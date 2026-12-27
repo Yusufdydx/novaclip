@@ -366,7 +366,8 @@ async fn create_task(
     let include_broll = if req.include_broll.unwrap_or(false) { 1i32 } else { 0i32 };
     let cut_long_pauses = if req.cut_long_pauses.unwrap_or(false) { 1i32 } else { 0i32 };
     let remove_filler_words = if req.remove_filler_words.unwrap_or(false) { 1i32 } else { 0i32 };
-    let auto_vertical_reframe = if req.auto_vertical_reframe.unwrap_or(false) { 1i32 } else { 0i32 };
+    // DIET BUILD: subject-tracking reframe engine is not installed; force static crop.
+    let auto_vertical_reframe = 0i32;
     let reframe_preset = req.reframe_preset.clone().unwrap_or_else(|| "talking_head".into());
     let reframe_frame_skip = req.reframe_frame_skip.unwrap_or(1).clamp(1, 10);
     let reframe_layout = req.reframe_layout.clone().unwrap_or_else(|| "single".into());
@@ -950,7 +951,7 @@ Rules:
 - translate_language: "" (none), "ko", "ja", "zh", "es", "fr", "de", "pt"
 - "add_subtitles": true unless user says no captions
 - "auto_memes": true only if user explicitly asks for memes/reactions/GIFs
-- "auto_vertical_reframe": true if user mentions vertical, vertical crop, subject tracking, or reframe
+- "auto_vertical_reframe": ALWAYS false in this diet build (subject tracking is disabled; vertical uses static center crop)
 
 Return ONLY valid JSON, no markdown, no explanations."##;
 
@@ -1001,7 +1002,8 @@ async fn ai_prompt_handler(
     let num_clips = params["num_clips"].as_i64().unwrap_or(5).clamp(1, 30) as i32;
     let aspect_ratio = match params["aspect_ratio"].as_str().unwrap_or("9:16") { "1:1" => "1:1", "16:9" => "16:9", "original" => "original", _ => "9:16" };
     let add_subtitles = if params["add_subtitles"].as_bool().unwrap_or(true) { 1i32 } else { 0i32 };
-    let auto_vertical_reframe = if params["auto_vertical_reframe"].as_bool().unwrap_or(false) { 1i32 } else { 0i32 };
+    // DIET BUILD: AI subject-tracking reframe (Python/YOLO) is not installed; always static crop.
+    let auto_vertical_reframe = 0i32;
     let reframe_preset = params["reframe_preset"].as_str().unwrap_or("talking_head");
     let reframe_layout = match params["reframe_layout"].as_str().unwrap_or("single") {
         "split" | "auto" => "split",
@@ -1071,7 +1073,7 @@ Gather, ONE question at a time, any of these that are still missing (never re-as
 3. Burn-in karaoke captions (field "add_subtitles"): true (yes) or false (no)
 4. Caption language (field "translate_language"): "" for the original audio language, otherwise one of en, es, fr, de, it, pt, nl, ru, zh, zh-TW, ja, ko, ar, hi, bn, tr, vi, th, id, pl, uk, sv
 5. Caption style (field "caption_template"): "default", "bold", "vibrant", "tiktok", "neon", "podcast", "minimal", "cinematic", "cyber", "clean"
-6. AI subject-tracking reframe (field "auto_vertical_reframe"): true/false — only relevant when orientation is 9:16
+6. AI subject-tracking reframe (field "auto_vertical_reframe"): ALWAYS false in this diet build (subject tracking disabled; vertical uses static center crop) — never ask about it, never set it true
 7. Originality boost (field "originality_boost"): "none", "light", "balanced", "strong"
 
 Keep questions casual and short, like a helpful friend, and offer 2-5 clickable options per question. If the user says "you decide", "just do it", "surprise me", etc., stop asking and pick smart defaults.
@@ -1084,7 +1086,7 @@ Question (you still need more info):
 {"type": "question", "field": "aspect_ratio", "question": "What orientation should the clips be in?", "options": [{"label": "Vertical 9:16", "value": "9:16"}, {"label": "Square 1:1", "value": "1:1"}, {"label": "Widescreen 16:9", "value": "16:9"}, {"label": "Original (no crop)", "value": "original"}], "params": {"aspect_ratio": "9:16"}}
 
 Ready (everything is locked in):
-{"type": "ready", "params": {"aspect_ratio": "9:16", "num_clips": 5, "add_subtitles": true, "caption_template": "default", "translate_language": "", "auto_vertical_reframe": true, "reframe_preset": "talking_head", "originality_boost": "none"}, "summary": "I'll cut 5 vertical shorts with AI subject tracking and burned-in karaoke captions."}
+{"type": "ready", "params": {"aspect_ratio": "9:16", "num_clips": 5, "add_subtitles": true, "caption_template": "default", "translate_language": "", "auto_vertical_reframe": false, "reframe_preset": "talking_head", "originality_boost": "none"}, "summary": "I'll cut 5 vertical shorts with burned-in karaoke captions."}
 
 Rules:
 - option labels are human-readable; option values and params values must be exact machine values listed above.

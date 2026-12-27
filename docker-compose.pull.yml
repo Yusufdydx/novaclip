@@ -1,0 +1,43 @@
+# VPS runtime — pulls prebuilt DIET images from GHCR (built by GitHub Actions).
+# No building on this 2GB box. Usage (after filling in .env with real keys):
+#   NOVACLIP_API_IMAGE=ghcr.io/<your-github>/novaclip-api:diet
+#   NOVACLIP_FRONTEND_IMAGE=ghcr.io/<your-github>/novaclip-frontend:diet
+#   docker compose -f docker-compose.pull.yml pull
+#   docker compose -f docker-compose.pull.yml up -d
+# Both ports stay on loopback; expose only via an authenticated reverse
+# proxy on 456.licofy.com -> 127.0.0.1:3000 (frontend nginx proxies the API).
+services:
+  api:
+    image: ${NOVACLIP_API_IMAGE:?set NOVACLIP_API_IMAGE to your GHCR diet api image}
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DATABASE_URL: sqlite:///app/data/novaclip.db
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?set GEMINI_API_KEY in .env}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:?set DEEPGRAM_API_KEY in .env}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      STT_PROVIDER: ${STT_PROVIDER:-deepgram}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
+      OUTPUT_DIR: /app/outputs
+      TEMP_DIR: /app/temp
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,https://456.licofy.com}
+      PORT: 8000
+    volumes:
+      - sqlite_data:/app/data
+      - media_data:/app/outputs
+      - temp_data:/app/temp
+    restart: unless-stopped
+
+  frontend:
+    image: ${NOVACLIP_FRONTEND_IMAGE:?set NOVACLIP_FRONTEND_IMAGE to your GHCR diet frontend image}
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  sqlite_data:
+  media_data:
+  temp_data:
