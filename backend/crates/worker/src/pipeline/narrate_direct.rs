@@ -944,7 +944,7 @@ async fn plan_direct(
     if !blocking_now {
         for (ii, iv) in intervals.iter_mut().enumerate() {
             if check_cancelled(db, task_id_str).await { return Ok(()); }
-            emit_progress(db, task_id_str, 50 + (ii as i32 * 30 / intervals.len().max(1)), &format!("Finding source moment {} of {}…", ii + 1, intervals.len()), "processing").await;
+            emit_progress(db, task_id_str, 50 + ((ii * 30 / intervals.len().max(1)) as i32), &format!("Finding source moment {} of {}…", ii + 1, intervals.len()), "processing").await;
             let windows = source_windows(&source_sentences);
             let mut best: Option<(usize, usize, f64, String)> = None; // start_sent, end_sent, conf, matched_text
             for (w_lo, w_hi) in &windows {
@@ -1219,7 +1219,7 @@ async fn render_direct(
 ) -> Result<()> {
     let source_path = PathBuf::from(row.source_path.clone().context("source_path missing on plan row")?);
     let vo_path = PathBuf::from(row.vo_path.clone().context("vo_path missing on plan row")?);
-    let edl: Value = serde_json::from_str(row.edl_json.clone().context("edl_json missing")?).context("invalid stored EDL")?;
+    let edl: Value = serde_json::from_str(row.edl_json.as_deref().context("edl_json missing")?).context("invalid stored EDL")?;
 
     // render gates: blocking defects + unacknowledged low-confidence
     if let Some(defects) = row.defects_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
@@ -1250,7 +1250,7 @@ async fn render_direct(
 
     for (i, seg) in segments.iter().enumerate() {
         if check_cancelled(db, task_id_str).await { return Ok(()); }
-        let pct = 10 + (i as i32 * 70 / segments.len().max(1));
+        let pct = 10 + ((i * 70 / segments.len().max(1)) as i32);
         emit_progress(db, task_id_str, pct, &format!("Rendering segment {} of {}…", i + 1, segments.len()), "processing").await;
         let out_path = output_dir.join(format!("{}-seg{:02}.mp4", slug, i + 1));
         match seg["type"].as_str().unwrap_or("") {
@@ -1292,7 +1292,7 @@ async fn render_direct(
                     ]).await?;
                     let _ = tokio::fs::remove_file(&list_path).await;
                     joined
-                }
+                };
                 let afade = format!("afade=t=in:st=0:d=0.03,afade=t=out:st={}:d=0.03", (dur - 0.03).max(0.0));
                 run_ffmpeg(&[
                     "-y".into(), "-i".into(), visual_path.to_str().context("bad path")?.to_string(),
