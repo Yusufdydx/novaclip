@@ -140,9 +140,11 @@ Each phase = one commit on `diet` → one Actions build → pull → post-deploy
 
 ---
 
-## Pending fixes (added 2026-12-28, do not start until told)
+## Pending fixes
 
-### P1 — History page: show error state + Retry outside the Narrate workspace
+_(P1 below was implemented 2026-12-28 — kept here as the record of what was fixed.)_
+
+### P1 — History page: show error state + Retry outside the Narrate workspace — DONE 2026-12-28
 - **Problem:** On History, a failed/error task is indistinguishable from a still-processing one: the status badge (History.tsx card) uses the same amber styling for every non-completed status, and neither the card nor the preview modal shows progress %, `progress_message`, or any error text — the modal only says "No clips available". There is also no Retry action anywhere except the Narrate workspace's Direct section, so a failed Direct job's error/retry is invisible from History and from the Task page.
 - **Fix when started:** (1) distinct red badge + error/progress text (status, %, message, provider error summary) on the History card and preview modal for `error`/`failed` tasks; (2) a Retry button reachable from History (and Task page): `POST /narrate-direct/jobs/{id}/plan` for `narrate-direct`, normal requeue/replan for other types; (3) keep completed-task UI unchanged.
 - **Acceptance:** a failed Direct job shows a red error badge + the verbatim provider error on its History card/modal, and Retry from History resumes planning (checkpointed) with spinner/progress feedback; processing and completed cards unchanged.

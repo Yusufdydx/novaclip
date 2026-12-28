@@ -3,7 +3,7 @@ import { useParams, Link } from "react-router-dom";
 import { ArrowLeft, RefreshCw, XCircle, Play, Pause, Download, ExternalLink, Trash2, Copy, Zap, Flame, Radio, Mic, Brain, Crop, Sparkles, CheckCircle2, MessageCircle, Send, X, Film, Wand2, ListChecks, ThumbsUp, AlertTriangle, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
-import { api } from "@/lib/api";
+import { api, API_BASE } from "@/lib/api";
 import { createTaskSSE } from "@/lib/sse";
 
 interface Clip {
@@ -493,6 +493,38 @@ export default function TaskPage() {
   const isRepurpose = task?.source_type === "repurpose" || task?.source_url?.startsWith("repurpose://");
   const isNarrateDirect = task?.source_type === "narrate-direct";
   const isNarrate = isNarrateDirect || task?.source_type === "narrate" || task?.source_url?.startsWith("narrate://");
+  const [retrying, setRetrying] = useState(false);
+  const [directErr, setDirectErr] = useState("");
+  const isFailedStatus = status === "error" || status === "failed";
+  useEffect(() => {
+    if (isNarrateDirect && isFailedStatus && id) {
+      fetch(`${API_BASE}/narrate-direct/jobs/${id}/plan`).then((r) => r.json()).then((d) => {
+        const pe = d?.provider_error;
+        if (pe?.error) setDirectErr(`[${pe.stage || "unknown"}] ${String(pe.error)}`);
+      }).catch(() => {});
+    }
+  }, [isNarrateDirect, isFailedStatus, id]);
+  const retryFailedTask = async () => {
+    if (!id) return;
+    setRetrying(true);
+    try {
+      if (isNarrateDirect) {
+        const r = await fetch(`${API_BASE}/narrate-direct/jobs/${id}/plan`, { method: "POST" });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "Retry failed");
+        toast.success("Analysis re-queued — resuming from checkpoints");
+      } else {
+        await api.resumeTask(id);
+        toast.success("Task resumed");
+      }
+      const t = await api.getTask(id);
+      setTask(t); setStatus(t.status); setProgress(t.progress || 0); setMessage(t.progress_message || "");
+      setDirectErr("");
+    } catch (e: any) {
+      toast.error(e.message || "Retry failed");
+    }
+    setRetrying(false);
+  };
 
   const handleApprovePlan = async () => {
     if (!id) return;
@@ -681,6 +713,21 @@ export default function TaskPage() {
             </motion.div>
           );
         })()}
+
+        {!loading && isFailedStatus && task && (
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} style={{ background: "rgba(127,29,29,0.15)", border: "1px solid rgba(239,68,68,0.45)", borderRadius: "20px", padding: "1.5rem 1.6rem", marginBottom: "2rem" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", color: "#f87171", fontWeight: 800, fontSize: "1rem", marginBottom: "0.6rem" }}>
+              <AlertTriangle size={18} /> Task failed{typeof progress === "number" && progress > 0 ? ` at ${progress}%` : ""}
+            </div>
+            <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "0.82rem", color: "#fca5a5", maxHeight: "220px", overflow: "auto", margin: "0 0 1rem" }}>{directErr || task.error_message || message || "No error detail recorded."}</pre>
+            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-sm" disabled={retrying} onClick={retryFailedTask} style={{ background: "#ef4444", color: "#fff", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
+                <RefreshCw size={14} /> {retrying ? "Retrying…" : isNarrateDirect ? "Retry analysis (resumes from checkpoints)" : "Retry task"}
+              </button>
+              {isNarrate && <Link to="/narration" className="btn btn-secondary btn-sm">Open Narrate workspace</Link>}
+            </div>
+          </motion.div>
+        )}
 
         {!loading && isRepurpose && status === "completed" && task && (
           <RepurposeResult task={task} taskId={id!} />

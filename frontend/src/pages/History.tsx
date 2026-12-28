@@ -1,14 +1,16 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
-import { ArrowLeft, ExternalLink, Trash2, Search, Play, X, Video, Film, Wand2 } from "lucide-react";
+import { ArrowLeft, ExternalLink, Trash2, Search, Play, X, Video, Film, Wand2, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
-import { api } from "@/lib/api";
+import { api, API_BASE } from "@/lib/api";
 
 interface TaskSummary {
   id: string;
   status: string;
   progress: number;
+  progress_message?: string;
+  error_message?: string;
   source_url: string;
   source_title?: string;
   source_type: string;
@@ -43,28 +45,73 @@ export default function History() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "studio" | "novaedit" | "repurpose" | "narrate" | "clipper">("all");
-  const [selectedTask, setSelectedTask] = useState<{ id: string; title: string; sourceType: string; clips: Clip[] } | null>(null);
+  const [selectedTask, setSelectedTask] = useState<{ id: string; title: string; sourceType: string; clips: Clip[]; status?: string; progress?: number; progressMessage?: string; errorMessage?: string } | null>(null);
+  const [retryingId, setRetryingId] = useState("");
+  const [directErrors, setDirectErrors] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    api.listTasks().then(async r => {
+  const isDirect = (t: { source_type?: string; sourceType?: string; source_url?: string }) =>
+    t.source_type === "narrate-direct" || t.sourceType === "narrate-direct" || t.source_url?.startsWith("narrate-direct://");
+  const isFailed = (s?: string) => s === "error" || s === "failed";
+
+  const retryTask = async (t: { id: string; source_type?: string; sourceType?: string; source_url?: string }) => {
+    setRetryingId(t.id);
+    try {
+      if (isDirect(t)) {
+        const r = await fetch(`${API_BASE}/narrate-direct/jobs/${t.id}/plan`, { method: "POST" });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || "Retry failed");
+        toast.success("Analysis re-queued — resuming from checkpoints");
+      } else {
+        await api.resumeTask(t.id);
+        toast.success("Task resumed");
+      }
+      await loadTasks(true);
+    } catch (e: any) {
+      toast.error(e.message || "Retry failed");
+    }
+    setRetryingId("");
+  };
+
+  const loadTasks = async (silent = false) => {
+    try {
+      const r = await api.listTasks();
       const taskList = r.tasks || [];
       setTasks(taskList);
-      setLoading(false);
-
-      // Fetch first clip ID for completed tasks to render real video poster frame
-      const map: Record<string, string> = {};
+      if (!silent) setLoading(false);
+      // Poster frames for completed tasks missing from the map (poll-safe)
+      setFirstClipMap((prev) => {
+        const next = { ...prev };
+        for (const t of taskList) {
+          if (t.status === "completed" && !next[t.id]) {
+            api.getTask(t.id).then((details) => {
+              if (details.clips?.[0]?.id) setFirstClipMap((m) => ({ ...m, [t.id]: details.clips[0].id }));
+            }).catch(() => {});
+          }
+        }
+        return next;
+      });
+      // Verbatim provider errors for failed Direct jobs (shown on card/modal)
       for (const t of taskList) {
-        if (t.status === "completed") {
-          try {
-            const details = await api.getTask(t.id);
-            if (details.clips?.[0]?.id) {
-              map[t.id] = details.clips[0].id;
-            }
-          } catch {}
+        if (isFailed(t.status) && isDirect(t)) {
+          fetch(`${API_BASE}/narrate-direct/jobs/${t.id}/plan`)
+            .then((rr) => rr.json())
+            .then((d) => {
+              const pe = d?.provider_error;
+              if (pe?.error) { const txt = `[${pe.stage || "unknown"}] ${String(pe.error)}`; setDirectErrors((m) => (m[t.id] === txt ? m : { ...m, [t.id]: txt })); }
+            })
+            .catch(() => {});
         }
       }
-      setFirstClipMap(map);
-    }).catch(() => setLoading(false));
+    } catch {
+      if (!silent) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadTasks();
+    // Auto-refresh: status/progress/errors update without a manual page reload
+    const iv = setInterval(() => { if (document.visibilityState === "visible") loadTasks(true); }, 3000);
+    return () => clearInterval(iv);
   }, []);
 
   const deleteTask = async (id: string, e: React.MouseEvent) => {
@@ -83,6 +130,10 @@ export default function History() {
         title: title || fullTask.source_title || fullTask.source_url,
         sourceType,
         clips: fullTask.clips || [],
+        status: fullTask.status,
+        progress: fullTask.progress,
+        progressMessage: fullTask.progress_message || "",
+        errorMessage: fullTask.error_message || "",
       });
     } catch (e) {
       toast.error("Failed to load task clips");
@@ -256,14 +307,14 @@ export default function History() {
                   style={{
                     position: "absolute", top: "0.75rem", right: "0.75rem",
                     fontSize: "0.7rem", fontWeight: 900, textTransform: "uppercase", padding: "0.25rem 0.75rem", borderRadius: "999px",
-                    background: task.status === "completed" ? "#047857" : "#854d0e",
+                    background: task.status === "completed" ? "#047857" : (task.status === "error" || task.status === "failed") ? "#7f1d1d" : "#854d0e",
                     color: "#ffffff",
-                    border: `1px solid ${task.status === "completed" ? "#10b981" : "#eab308"}`,
+                    border: `1px solid ${task.status === "completed" ? "#10b981" : (task.status === "error" || task.status === "failed") ? "#ef4444" : "#eab308"}`,
                     boxShadow: "0 4px 12px rgba(0,0,0,0.9)",
                     letterSpacing: "0.05em",
                   }}
                 >
-                  {task.status}
+                  {task.status}{(task.status === "processing" || task.status === "queued") && task.progress > 0 ? ` ${task.progress}%` : ""}
                 </span>
               </div>
 
@@ -280,6 +331,19 @@ export default function History() {
                     <span>•</span>
                     <span style={{ color: theme.accent, fontWeight: 700 }}>{task.clips_count} {task.clips_count === 1 ? "clip" : "clips"}</span>
                   </div>
+                  {(task.status === "processing" || task.status === "queued") && (
+                    <div style={{ marginTop: "0.35rem" }}>
+                      <div style={{ background: "#09090c", height: "6px", borderRadius: "3px", overflow: "hidden" }}>
+                        <div style={{ width: `${task.progress || 0}%`, background: theme.accent, height: "100%", transition: "width 0.4s ease-out" }} />
+                      </div>
+                      <div style={{ fontSize: "0.72rem", color: "#aaa", marginTop: "0.25rem" }}>{task.progress || 0}%{task.progress_message ? ` — ${task.progress_message}` : ""}</div>
+                    </div>
+                  )}
+                  {(task.status === "error" || task.status === "failed") && (
+                    <div style={{ marginTop: "0.35rem", fontSize: "0.72rem", color: "#f87171", lineHeight: 1.35 }}>
+                      {directErrors[task.id] || task.error_message || task.progress_message || "Task failed — open the task page or use Retry."}
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", borderTop: "1px solid rgba(255,255,255,0.06)", paddingTop: "0.75rem" }}>
@@ -295,6 +359,16 @@ export default function History() {
                     <ExternalLink size={12} /> Open Task Page
                   </Link>
 
+                  {(task.status === "error" || task.status === "failed") && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={(e) => { e.stopPropagation(); retryTask(task); }}
+                      disabled={retryingId === task.id}
+                      style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", color: "#f87171", borderColor: "rgba(239,68,68,0.4)", flexShrink: 0 }}
+                    >
+                      <RefreshCw size={13} /> {retryingId === task.id ? "Retrying…" : "Retry"}
+                    </button>
+                  )}
                   <button
                     className="btn btn-ghost btn-icon btn-sm"
                     onClick={(e) => deleteTask(task.id, e)}
@@ -347,8 +421,29 @@ export default function History() {
                 <button className="btn btn-ghost btn-icon" onClick={() => setSelectedTask(null)}><X size={18} /></button>
               </div>
 
+              {(selectedTask.status === "error" || selectedTask.status === "failed") && (
+                <div style={{ background: "rgba(127,29,29,0.18)", border: "1px solid rgba(239,68,68,0.45)", borderRadius: "12px", padding: "1rem 1.1rem", marginBottom: "1rem" }}>
+                  <div style={{ color: "#f87171", fontWeight: 800, fontSize: "0.85rem", marginBottom: "0.35rem" }}>Task failed{typeof selectedTask.progress === "number" && selectedTask.progress > 0 ? ` at ${selectedTask.progress}%` : ""}</div>
+                  <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "0.78rem", color: "#fca5a5", maxHeight: "180px", overflow: "auto", margin: 0 }}>{directErrors[selectedTask.id] || selectedTask.errorMessage || selectedTask.progressMessage || "No error detail recorded."}</pre>
+                  <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem", flexWrap: "wrap" }}>
+                    <button type="button" className="btn btn-sm" disabled={retryingId === selectedTask.id} onClick={() => retryTask(selectedTask)} style={{ background: "#ef4444", color: "#fff", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
+                      <RefreshCw size={14} /> {retryingId === selectedTask.id ? "Retrying…" : isDirect(selectedTask) ? "Retry analysis (resumes from checkpoints)" : "Retry task"}
+                    </button>
+                    <Link to={`/task/${selectedTask.id}`} className="btn btn-secondary btn-sm" onClick={() => setSelectedTask(null)}>Open Task Page</Link>
+                  </div>
+                </div>
+              )}
+              {(selectedTask.status === "processing" || selectedTask.status === "queued") && (
+                <div style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.12)", borderRadius: "12px", padding: "1rem 1.1rem", marginBottom: "1rem" }}>
+                  <div style={{ color: "#fff", fontWeight: 800, fontSize: "0.85rem", marginBottom: "0.4rem" }}>Processing… {selectedTask.progress || 0}%</div>
+                  <div style={{ background: "#09090c", height: "8px", borderRadius: "4px", overflow: "hidden", marginBottom: "0.4rem" }}>
+                    <div style={{ width: `${selectedTask.progress || 0}%`, background: selectedAccent, height: "100%", transition: "width 0.4s ease-out" }} />
+                  </div>
+                  <div style={{ fontSize: "0.78rem", color: "#aaa" }}>{selectedTask.progressMessage || "Working…"}</div>
+                </div>
+              )}
               {selectedTask.clips.length === 0 ? (
-                <p style={{ color: "#888", fontSize: "0.9rem", textAlign: "center", padding: "2rem 0" }}>No clips available for this task.</p>
+                <p style={{ color: "#888", fontSize: "0.9rem", textAlign: "center", padding: "2rem 0" }}>{(selectedTask.status === "processing" || selectedTask.status === "queued") ? "Clips will appear here when rendering finishes." : "No clips available for this task."}</p>
               ) : (
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "1rem" }}>
                   {selectedTask.clips.map(clip => {

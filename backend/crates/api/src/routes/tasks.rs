@@ -87,6 +87,8 @@ async fn list_tasks(
             "id": t.id,
             "status": t.status,
             "progress": t.progress,
+            "progress_message": t.progress_message,
+            "error_message": t.error_message,
             "source_url": t.source_url,
             "source_title": t.source_title,
             "source_type": t.source_type,
