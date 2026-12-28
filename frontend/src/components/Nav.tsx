@@ -69,6 +69,7 @@ export default function Nav() {
       studio: studioBroll === "ai" ? { background: "#d946ef", color: "#fff", glow: "rgba(217,70,239,0.28)" } : studioBroll === "ai-shorts" ? { background: "#a855f7", color: "#fff", glow: "rgba(168,85,247,0.28)" } : { background: "#8b5cf6", color: "#fff", glow: "rgba(139,92,246,0.28)" },
       repurpose: { background: "#f43f5e", color: "#fff", glow: "rgba(244,63,94,0.28)" },
       youtube: { background: "#ef4444", color: "#fff", glow: "rgba(239,68,68,0.35)" },
+      narrate: { background: "#10b981", color: "#fff", glow: "rgba(16,185,129,0.28)" },
     }[tab];
 
     return {
