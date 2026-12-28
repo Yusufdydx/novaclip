@@ -61,7 +61,7 @@ jobs:
         working-directory: ./backend
         run: |
           set +e
-          cargo test -p novaclip-worker --lib 2>&1 | tee /tmp/cargo-test.log
+          cargo test -p novaclip-worker --lib --no-default-features 2>&1 | tee /tmp/cargo-test.log
           code=${PIPESTATUS[0]}
           if [ $code -ne 0 ]; then
             grep -A8 "^error\|^failures:" /tmp/cargo-test.log | head -80
