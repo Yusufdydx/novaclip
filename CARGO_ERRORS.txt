@@ -1,1 +1,9 @@
-No cargo errors — last Actions run 52366490755 (fd26e9d) succeeded; deployed and verified 2026-12-28.
+error[E0599]: no method named `next_entry` found for struct `std::fs::ReadDir` in the current scope
+  --> crates/worker/src/pipeline/edit.rs:79:48
+   |
+79 |                 while let Ok(Some(entry)) = rd.next_entry() {
+   |                                                ^^^^^^^^^^ method not found in `std::fs::ReadDir`
+
+For more information about this error, try `rustc --explain E0599`.
+warning: `novaclip-worker` (lib) generated 3 warnings
+error: could not compile `novaclip-worker` (lib) due to 1 previous error; 3 warnings emitted
