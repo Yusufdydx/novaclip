@@ -5,6 +5,7 @@ pub mod media;
 pub mod ai_edit;
 pub mod youtube_studio;
 pub mod youtube_cookies;
+pub mod library;
 pub mod mcp;
 
 pub use health::health_router;
@@ -14,4 +15,5 @@ pub use media::media_router;
 pub use ai_edit::ai_edit_router;
 pub use youtube_studio::youtube_router;
 pub use youtube_cookies::youtube_cookies_router;
+pub use library::library_router;
 pub use mcp::mcp_router;

@@ -74,6 +74,17 @@ export const api = {
     return r.ok;
   },
 
+  async recropClip(taskId: string, clipId: string, position: string) {
+    const r = await fetch(`${API_BASE}/tasks/${taskId}/clips/${clipId}/recrop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ position }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Re-crop failed");
+    return d;
+  },
+
   async trimClip(taskId: string, clipId: string, startOffset: number, endOffset: number) {
     const r = await fetch(`${API_BASE}/tasks/${taskId}/clips/${clipId}`, {
       method: "PATCH",

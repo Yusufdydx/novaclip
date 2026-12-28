@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { Check, ChevronDown, ChevronUp, FileText, Link2, Megaphone, Sparkles, Upload, Video, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
+import LibraryPicker from "../components/LibraryPicker";
 import { GEMINI_MODELS, OPENROUTER_MODELS, type LlmProvider } from "../lib/llmModels";
 
 const PLATFORMS = [
@@ -24,6 +25,7 @@ export default function Repurpose() {
   const [sourceMode, setSourceMode] = useState<"task" | "upload" | "youtube">("upload");
   const [tasks, setTasks] = useState<any[]>([]);
   const [sourceTaskId, setSourceTaskId] = useState("");
+  const [pickedClipIds, setPickedClipIds] = useState<string[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [url, setUrl] = useState("");
   const [campaignName, setCampaignName] = useState("");
@@ -108,7 +110,17 @@ export default function Repurpose() {
             <section style={cardStyle}>
               <h3 style={headingStyle}><Video size={17} color="#fb7185" /> Choose source content</h3>
               <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap", marginBottom: "1rem" }}>{(["upload","youtube","task"] as const).map(mode => <button key={mode} onClick={() => setSourceMode(mode)} style={pill(sourceMode === mode)}>{mode === "task" ? "Completed Task" : mode === "upload" ? "Upload Video" : "YouTube URL"}</button>)}</div>
-              {sourceMode === "task" && <select value={sourceTaskId} onChange={e => setSourceTaskId(e.target.value)} style={inputStyle}>{tasks.map(t => <option key={t.id} value={t.id}>{t.source_title || t.source_url}</option>)}</select>}
+              {sourceMode === "task" && (
+                <div>
+                  <LibraryPicker
+                    mode="single"
+                    value={pickedClipIds}
+                    onChange={(ids, clips) => { setPickedClipIds(ids); setSourceTaskId(clips[0]?.task_id || ""); }}
+                    placeholder="Search completed jobs by title…"
+                  />
+                  {tasks.length === 0 && <div style={{ fontSize: ".72rem", color: "#888", marginTop: ".35rem" }}>Tip: jobs created in Nova Clipper will appear here once completed.</div>}
+                </div>
+              )}
               {sourceMode === "upload" && <><input ref={fileRef} type="file" accept="video/*" hidden onChange={e => setFile(e.target.files?.[0] || null)} /><button onClick={() => fileRef.current?.click()} style={{ ...inputStyle, cursor: "pointer" }}><Upload size={15} /> {file?.name || "Choose video file"}</button></>}
               {sourceMode === "youtube" && <div style={{ position: "relative" }}><Link2 size={15} style={{ position: "absolute", left: 12, top: 13, color: "#777" }} /><input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://youtube.com/watch?v=..." style={{ ...inputStyle, paddingLeft: 36 }} /></div>}
             </section>

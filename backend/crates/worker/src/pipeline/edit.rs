@@ -8,6 +8,9 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
+use crate::pipeline::clip::extract_clip;
+use crate::pipeline::crop::output_dimensions;
+use crate::pipeline::download::{extract_video_id, resolve_upload_path};
 use crate::pipeline::originality::apply_originality_boost;
 use crate::pipeline::reframe::{apply_vertical_reframe, ReframeOptions};
 use crate::pipeline::transcribe::DeepgramWord;
@@ -159,6 +162,105 @@ async fn save_video(db: &DbPool, clip_id: &str, file: &Path, clean: Option<&str>
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Re-render a clip from the retained source with a new crop position (left/center/right).
+/// Replaces the clip's files atomically-ish: extracts fresh raw, re-burns captions if the
+/// task had them, updates the DB row, then deletes superseded files.
+pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: &str) -> Result<String> {
+    if !matches!(position, "left" | "center" | "right") {
+        bail!("position must be left, center, or right");
+    }
+    let task = get_task(db, task_id).await?;
+    let temp_dir = std::env::var("TEMP_DIR").unwrap_or_else(|_| "temp".into());
+
+    let source = if task.source_type == "upload" || task.source_url.starts_with("upload://") {
+        resolve_upload_path(&task.source_url, &temp_dir)
+    } else if let Some(vid) = extract_video_id(&task.source_url) {
+        let direct = PathBuf::from(&temp_dir).join(format!("{}.mp4", vid));
+        if direct.exists() {
+            direct
+        } else {
+            // Fall back to any downloaded file whose stem matches the video id.
+            let mut found = direct.clone();
+            if let Ok(mut rd) = tokio::fs::read_dir(&temp_dir).await {
+                while let Ok(Some(entry)) = rd.next_entry().await {
+                    let p = entry.path();
+                    if p.file_stem().map(|s| s == vid.as_str()).unwrap_or(false) {
+                        found = p;
+                        break;
+                    }
+                }
+            }
+            found
+        }
+    } else {
+        bail!("Cannot locate source file for this task");
+    };
+    if !source.exists() {
+        bail!("Source video no longer available on server (deleted or expired)");
+    }
+
+    let output_dir = Path::new(&clip.file_path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let stem = clip.file_name.trim_end_matches(".mp4");
+    let stem = stem.strip_suffix("-captioned").unwrap_or(stem);
+    let slug = match stem.rsplit_once("-clip") {
+        Some((head, tail)) if tail.chars().all(|c| c.is_ascii_digit()) && !head.is_empty() => head.to_string(),
+        _ => "clip".to_string(),
+    };
+
+    let raw = extract_clip(
+        &source, &output_dir, clip.clip_order, &clip.start_time, &clip.end_time,
+        &task.aspect_ratio, task_id, false, &slug, position,
+    )
+    .await?;
+
+    let mut final_path = raw.clone();
+    let mut new_clean: Option<PathBuf> = None;
+    if task.add_subtitles {
+        let mut style = get_caption_style(&task.caption_template, &task.font_family, task.font_size, &task.font_color);
+        let h = task.highlight_color.trim_start_matches('#');
+        if h.len() == 6 {
+            style.highlight_color = format!("&H00{}{}{}&", &h[4..6], &h[0..2], &h[2..4]);
+        }
+        style.word_pop = task.caption_animation == "word_pop";
+        let words: Vec<DeepgramWord> = clip
+            .words_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        if !words.is_empty() {
+            let refs: Vec<&DeepgramWord> = words.iter().collect();
+            let (w, ht) = output_dimensions(&task.aspect_ratio);
+            let raw_stem = raw.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            match burn_captions(&raw, &output_dir, &refs, 0.0, &style, clip.hook_title.as_deref(), clip.duration, w, ht, &raw_stem).await {
+                Ok(p) => {
+                    new_clean = Some(raw.clone());
+                    final_path = p;
+                }
+                Err(e) => {
+                    tracing::warn!("Recrop caption burn failed, keeping raw clip: {}", e);
+                }
+            }
+        }
+    }
+
+    let old_paths: Vec<String> = std::iter::once(clip.file_path.clone())
+        .chain(clip.clean_path.clone().into_iter())
+        .collect();
+    let clean_str = new_clean.as_ref().map(|p| p.to_str().unwrap_or_default().to_string());
+    save_video(db, &clip.id, &final_path, clean_str.as_deref()).await?;
+    for old in old_paths {
+        let keep = old == utf8(&final_path).unwrap_or_default()
+            || clean_str.as_deref() == Some(old.as_str());
+        if !keep && !old.trim().is_empty() {
+            tokio::fs::remove_file(&old).await.ok();
+        }
+    }
+    Ok(final_path.to_str().unwrap_or_default().to_string())
 }
 
 /// Burn captions onto the clean copy of a clip and make that the clip's video.

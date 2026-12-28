@@ -12,6 +12,7 @@ pub struct Task {
     pub source_title: Option<String>,
     pub source_type: String,
     pub aspect_ratio: String,
+    pub crop_position: String,
     pub num_clips: i32,
     pub font_family: String,
     pub font_size: i32,

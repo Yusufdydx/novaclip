@@ -48,6 +48,7 @@ export default function Home() {
   const [dragOver, setDragOver] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [aspectRatio, setAspectRatio] = useState("9:16");
+  const [cropPosition, setCropPosition] = useState("center");
   const [numClips, setNumClips] = useState(5);
   const [clipInputStr, setClipInputStr] = useState("5");
   const [captionTemplate, setCaptionTemplate] = useState("default");
@@ -137,6 +138,7 @@ export default function Home() {
         url: sourceUrl,
         source_title: sourceTitle,
         aspect_ratio: aspectRatio,
+        crop_position: cropPosition,
         num_clips: numClips,
         font_family: fontFamily,
         font_size: fontSize,
@@ -575,6 +577,36 @@ export default function Home() {
                             <Plus size={14} />
                           </button>
                         </div>
+                      </div>
+
+                      {/* Crop Position (static slice of the frame) */}
+                      <div style={{ marginBottom: "0.85rem" }}>
+                        <span style={{ display: "block", fontSize: "0.72rem", color: "#aaa", marginBottom: "0.45rem", fontWeight: 700, textAlign: "center" }}>Crop Position (which slice of the frame to keep)</span>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "0.35rem" }}>
+                          {([
+                            { id: "left", label: "Left" },
+                            { id: "center", label: "Center" },
+                            { id: "right", label: "Right" },
+                          ] as const).map(p => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => setCropPosition(p.id)}
+                              style={{
+                                padding: "0.45rem 0.3rem", borderRadius: "8px", cursor: "pointer",
+                                border: `1px solid ${cropPosition === p.id ? "var(--accent)" : "rgba(255,255,255,0.1)"}`,
+                                background: cropPosition === p.id ? "rgba(255,224,0,0.12)" : "#0d0d11",
+                                color: cropPosition === p.id ? "var(--accent)" : "#aaa",
+                                fontSize: "0.78rem", fontWeight: 700,
+                              }}
+                            >
+                              {p.label}
+                            </button>
+                          ))}
+                        </div>
+                        <span style={{ display: "block", fontSize: "0.7rem", color: "#888", marginTop: "0.35rem", textAlign: "center", lineHeight: 1.3 }}>
+                          Pick Left/Right when the speaker sits off-center. You can also adjust per clip later on the task page.
+                        </span>
                       </div>
 
                       {/* AI Vertical Reframe Button with Checkmark & Subtitle explanation */}

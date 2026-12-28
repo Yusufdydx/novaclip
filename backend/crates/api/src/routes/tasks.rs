@@ -34,6 +34,7 @@ pub fn tasks_router() -> Router<AppState> {
         .route("/tasks/{id}/clips/{clip_id}", delete(delete_clip).patch(trim_clip))
         .route("/tasks/{id}/clips/{clip_id}/split", post(split_clip))
         .route("/tasks/{id}/clips/{clip_id}/captions", patch(update_captions))
+        .route("/tasks/{id}/clips/{clip_id}/recrop", post(recrop_clip))
         .route("/tasks/{id}/clips/merge", post(merge_clips))
         .route("/tasks/{id}/watermark", post(upload_watermark).layer(DefaultBodyLimit::max(20 * 1024 * 1024)))
         .route("/tasks/ai-prompt", post(ai_prompt_handler))
@@ -274,6 +275,7 @@ struct CreateTaskRequest {
     url: Option<String>,
     source: Option<Value>,
     aspect_ratio: Option<String>,
+    crop_position: Option<String>,
     num_clips: Option<i32>,
     font_family: Option<String>,
     font_size: Option<i32>,
@@ -354,6 +356,13 @@ async fn create_task(
         req.aspect_ratio.as_deref().unwrap_or("9:16")
     ).to_string();
 
+    let crop_position = match req.crop_position.as_deref() {
+        Some("left") => "left",
+        Some("right") => "right",
+        _ => "center",
+    }
+    .to_string();
+
     let font_color = normalize_color(req.font_color.as_deref().unwrap_or("#FFFFFF"));
     let filtered_words_json = serde_json::to_string(
         &req.filtered_words.unwrap_or_default()
@@ -404,8 +413,8 @@ async fn create_task(
             reframe_frame_skip, reframe_layout, speaker_active_switch, split_divider,
             originality_boost, translate_language, giphy_api_key,
             studio_payload, highlight_color, caption_animation, auto_emojis,
-             watermark_position, watermark_opacity, novaedit_payload, llm_provider, repurpose_payload)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
+             watermark_position, watermark_opacity, novaedit_payload, llm_provider, repurpose_payload, crop_position)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
     )
     .bind(task_id.to_string())
     .bind(&url)
@@ -446,6 +455,7 @@ async fn create_task(
     .bind(novaedit_payload_json)
     .bind(req.llm_provider.as_deref().unwrap_or("gemini-3.1-flash-lite"))
     .bind(repurpose_payload_json)
+    .bind(&crop_position)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -517,6 +527,7 @@ async fn get_task(
         "source_title": task.source_title,
         "source_type": task.source_type,
         "aspect_ratio": task.aspect_ratio,
+        "crop_position": task.crop_position,
         "num_clips": task.num_clips,
         "font_family": task.font_family,
         "font_size": task.font_size,
@@ -1400,6 +1411,26 @@ async fn delete_clip(
         }
     }
     Ok(Json(json!({"message": "Clip deleted"})))
+}
+
+#[derive(Deserialize)]
+struct RecropRequest {
+    position: Option<String>,
+}
+
+async fn recrop_clip(
+    State(state): State<AppState>,
+    Path((task_id, clip_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<RecropRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let position = req.position.as_deref().unwrap_or("center");
+    let clip = edit::get_clip(&state.db, &task_id.to_string(), &clip_id.to_string())
+        .await
+        .map_err(bad_request)?;
+    let file_path = edit::recrop(&state.db, &task_id.to_string(), &clip, position)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(json!({"message": "Clip re-cropped", "file_path": file_path, "position": position})))
 }
 
 #[derive(Deserialize)]

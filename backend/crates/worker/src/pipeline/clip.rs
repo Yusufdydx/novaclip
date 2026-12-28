@@ -5,6 +5,12 @@ use crate::pipeline::dedup::timestamp_to_seconds;
 
 /// Filesystem-safe slug from a video title (lowercase, ASCII, max 60 chars).
 pub fn slugify_title(title: &str) -> String {
+    // Strip a trailing media extension so upload filenames don't leak ".mp4" into slugs.
+    let lower = title.to_ascii_lowercase();
+    let title = ["mp4", "mov", "mkv", "webm", "avi", "m4v"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(&format!(".{}", ext)))
+        .unwrap_or(title);
     let mut slug = String::new();
     let mut last_dash = false;
     for ch in title.chars() {
@@ -23,21 +29,29 @@ pub fn slugify_title(title: &str) -> String {
     if slug.len() < 2 { "video".to_string() } else { slug }
 }
 
-/// Build FFmpeg crop/scale filter string for a given aspect ratio
-pub fn build_crop_filter(aspect_ratio: &str) -> String {
+/// Horizontal crop offset expression for a crop width against input width `iw`.
+fn crop_x(position: &str, crop_w: u32) -> String {
+    match position {
+        "left" => "0".to_string(),
+        "right" => format!("(iw-{})", crop_w),
+        _ => format!("(iw-{})/2", crop_w),
+    }
+}
+
+/// Build FFmpeg crop/scale filter string for a given aspect ratio + crop position.
+pub fn build_crop_filter(aspect_ratio: &str, position: &str) -> String {
     match aspect_ratio {
         "9:16" => {
-            // Smart center crop for vertical: take full height, crop width proportionally
-            "scale=-1:1920:flags=lanczos,crop=1080:1920:(iw-1080)/2:0,setsar=1".to_string()
+            format!("scale=-1:1920:flags=lanczos,crop=1080:1920:{}:0,setsar=1", crop_x(position, 1080))
         }
         "1:1" => {
-            "scale=-1:1080:flags=lanczos,crop=1080:1080:(iw-1080)/2:(ih-1080)/2,setsar=1".to_string()
+            format!("scale=-1:1080:flags=lanczos,crop=1080:1080:{}:0,setsar=1", crop_x(position, 1080))
         }
         "16:9" => {
             "scale=1920:-1:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1".to_string()
         }
         "4:3" => {
-            "scale=-1:1080:flags=lanczos,crop=1440:1080:(iw-1440)/2:0,setsar=1".to_string()
+            format!("scale=-1:1080:flags=lanczos,crop=1440:1080:{}:0,setsar=1", crop_x(position, 1440))
         }
         _ => "".to_string(), // original — no filter
     }
@@ -55,6 +69,7 @@ pub async fn extract_clip(
     task_id: &str,
     skip_crop: bool,
     title_slug: &str,
+    crop_position: &str,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(output_dir).await?;
 
@@ -84,7 +99,7 @@ pub async fn extract_clip(
     ];
 
     if !skip_crop {
-        let crop_filter = build_crop_filter(aspect_ratio);
+        let crop_filter = build_crop_filter(aspect_ratio, crop_position);
         if !crop_filter.is_empty() {
             args.extend(["-vf".into(), crop_filter]);
         }

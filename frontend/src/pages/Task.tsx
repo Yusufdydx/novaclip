@@ -136,6 +136,18 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
     else { videoRef.current.play(); setPlaying(true); }
   };
 
+  const recrop = async (position: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      toast.success(`Re-cropping (${position})…`);
+      await api.recropClip(taskId, clip.id, position);
+      toast.success("Clip re-cropped");
+      window.location.reload();
+    } catch (err: any) {
+      toast.error(err.message || "Re-crop failed");
+    }
+  };
+
   const deleteClip = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!confirm("Delete this clip?")) return;
@@ -261,6 +273,11 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
           <button className="btn btn-ghost btn-sm" onClick={(e) => { e.stopPropagation(); onPublish(); }} title="Publish to social" style={{ background: "rgba(244,63,94,0.12)", color: "#fb7185", display: "flex", alignItems: "center", gap: "0.3rem", flexShrink: 0, padding: "0.5rem 0.75rem" }}>
             <Upload size={13} /> Publish
           </button>
+          {(["left", "center", "right"] as const).map((pos) => (
+            <button key={pos} className="btn btn-ghost btn-sm" onClick={(e) => recrop(pos, e)} title={`Re-crop ${pos}`} style={{ color: "#aaa", flexShrink: 0, padding: "0.5rem 0.55rem", fontSize: "0.72rem", fontWeight: 700, textTransform: "capitalize" }}>
+              {pos === "left" ? "◀ L" : pos === "right" ? "R ▶" : "C"}
+            </button>
+          ))}
           <button className="btn btn-ghost btn-icon btn-sm" onClick={deleteClip} title="Delete clip" style={{ color: "#ef4444", flexShrink: 0 }}>
             <Trash2 size={13} />
           </button>

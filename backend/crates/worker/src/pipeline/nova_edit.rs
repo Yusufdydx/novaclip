@@ -326,7 +326,23 @@ async fn preprocess_footage(
     let total = payload.footage.len();
 
     for (i, upload_ref) in payload.footage.iter().enumerate() {
-        let path = resolve_upload_path(upload_ref, &cfg.temp_dir);
+        // Library picker refs: clip://<clip_id> resolves via DB to the clip's file.
+        let path = if let Some(clip_id) = upload_ref.strip_prefix("clip://") {
+            let found: Option<String> = sqlx::query_scalar(
+                "SELECT file_path FROM generated_clips WHERE id = ?",
+            )
+            .bind(clip_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+            match found {
+                Some(fp) => PathBuf::from(fp),
+                None => PathBuf::from(""),
+            }
+        } else {
+            resolve_upload_path(upload_ref, &cfg.temp_dir)
+        };
         if !path.exists() {
             warn!("NovaEdit footage missing: {} — skipping", path.display());
             continue;

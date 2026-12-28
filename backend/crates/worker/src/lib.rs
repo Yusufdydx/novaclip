@@ -123,6 +123,7 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         source_type: task.source_type.clone(),
         source_title: task.source_title.clone().unwrap_or_default(),
         aspect_ratio: task.aspect_ratio.clone(),
+        crop_position: task.crop_position.clone(),
         num_clips: task.num_clips,
         font_family: task.font_family.clone(),
         font_size: task.font_size,
@@ -464,6 +465,7 @@ async fn process_standard_task(
             &task_id.to_string(),
             use_reframe,
             &title_slug,
+            &cfg.crop_position,
         )
         .await?;
 
@@ -506,7 +508,7 @@ async fn process_standard_task(
                 Err(e) => {
                     warn!("Vertical reframe failed: {} — falling back to center crop", e);
                     let fallback = output_dir.join(format!("fallback_{}_{}.mp4", i + 1, &task_id_str[..8]));
-                    let crop_filter = build_crop_filter(&cfg.aspect_ratio);
+                    let crop_filter = build_crop_filter(&cfg.aspect_ratio, &cfg.crop_position);
                     if crop_filter.is_empty() {
                         raw_clip_path
                     } else {

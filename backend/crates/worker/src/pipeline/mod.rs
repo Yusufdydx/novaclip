@@ -56,6 +56,7 @@ pub struct PipelineConfig {
     pub source_type: String,
     pub source_title: String,
     pub aspect_ratio: String,
+    pub crop_position: String,
     pub num_clips: i32,
     pub font_family: String,
     pub font_size: i32,

@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../lib/api";
+import LibraryPicker, { type LibraryClip } from "../components/LibraryPicker";
 import { GEMINI_MODELS, OPENROUTER_VISION_MODEL_OPTIONS, OPENROUTER_VISION_MODELS, type LlmProvider } from "../lib/llmModels";
 
 const TONES = [
@@ -16,6 +17,7 @@ export default function NovaEdit() {
   const navigate = useNavigate();
 
   const [files, setFiles] = useState<File[]>([]);
+  const [libraryClips, setLibraryClips] = useState<LibraryClip[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<Record<number, number>>({});
   const inputRef = useRef<HTMLInputElement>(null);
@@ -65,8 +67,8 @@ export default function NovaEdit() {
   };
 
   const handleCreate = async () => {
-    if (files.length === 0) {
-      toast.error("Upload at least one footage clip first");
+    if (files.length === 0 && libraryClips.length === 0) {
+      toast.error("Upload footage or pick existing clips from your library");
       return;
     }
     if (!product.trim() && !instruction.trim()) {
@@ -75,7 +77,7 @@ export default function NovaEdit() {
     }
     setLoading(true);
     try {
-      const footage = await handleUploadAll();
+      const footage = [...(await handleUploadAll()), ...libraryClips.map((c) => `clip://${c.clip_id}`)];
       if (footage.length === 0) {
         toast.error("No footage could be uploaded");
         return;
@@ -176,6 +178,23 @@ export default function NovaEdit() {
                 ))}
               </div>
             )}
+
+            <div style={{ marginTop: "1rem", paddingTop: "1rem", borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.82rem", color: "#aaa", fontWeight: 700, marginBottom: "0.4rem" }}>
+                <Film size={15} color="#22d3ee" /> Or pick existing clips from your jobs
+              </label>
+              <LibraryPicker
+                mode="multiple"
+                value={libraryClips.map((c) => c.clip_id)}
+                onChange={(_ids, clips) => setLibraryClips(clips)}
+                placeholder="Search clips by video title or hook…"
+              />
+              {libraryClips.length > 0 && (
+                <div style={{ fontSize: "0.72rem", color: "#22d3ee", marginTop: "0.4rem", fontWeight: 700 }}>
+                  {libraryClips.length} library clip{libraryClips.length === 1 ? "" : "s"} selected
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Creative Brief */}

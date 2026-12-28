@@ -38,7 +38,7 @@ pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
     let cookies_file = cookies_file();
 
     let mut yt_args: Vec<String> = vec![
-        "--format".into(), "bestvideo*+bestaudio/best".into(),
+        "--format".into(), "bestvideo*[height<=1080]+bestaudio/best[height<=1080]/best".into(),
         "--merge-output-format".into(), "mp4".into(),
         "--output".into(), output_template.clone(),
         "--no-playlist".into(),
