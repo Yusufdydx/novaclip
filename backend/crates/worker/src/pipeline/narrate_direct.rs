@@ -983,7 +983,7 @@ async fn plan_direct(
         }
         let system = "You verify narration structure. The user speaks 'clip clip clip' to open and close instruction intervals. Return ONLY JSON: {\"complete\": bool, \"defects\": [{\"code\": string, \"after_sentence_index\": int, \"message\": string}], \"instruction_ranges\": [{\"instruction_index\": int, \"sentence_start\": int, \"sentence_end\": int}]}. complete=false if any interval is unclosed, empty, or nested. Never invent sentence indices.";
         let user = format!("MARKERS:\n{}\nSENTENCES:\n{}", marker_notes, vo_listing);
-        let ckpt_plan: Option<Value> = parse_stored(&row.segment_plan_json).filter(|v| !v.is_null() && v.get("complete").is_some());
+        let ckpt_plan: Option<Value> = parse_stored(&row.segment_plan_json).filter(|v: &Value| !v.is_null() && v.get("complete").is_some());
         let v = match ckpt_plan {
             Some(v) => { info!("narrate-direct {} reusing Call A checkpoint", task_id_str); v }
             None => gemini_or_store(db, task_id_str, cfg, "call_a_vo_plan", system, user, 4096).await?,
