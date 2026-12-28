@@ -924,7 +924,7 @@ async fn delete_task(
     if let Some((source_url, source_type)) = source {
         let temp_dir = PathBuf::from(&state.config.temp_dir);
         if source_url.starts_with("upload://") || source_type == "upload" {
-            let name = Path::new(source_url.strip_prefix("upload://").unwrap_or(&source_url))
+            let name = std::path::Path::new(source_url.strip_prefix("upload://").unwrap_or(&source_url))
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -932,7 +932,7 @@ async fn delete_task(
             if !name.is_empty() {
                 let p = temp_dir.join("uploads").join(&name);
                 tokio::fs::remove_file(&p).await.ok();
-                let stem = Path::new(&name).file_stem().unwrap_or_default().to_string_lossy();
+                let stem = std::path::Path::new(&name).file_stem().unwrap_or_default().to_string_lossy();
                 tokio::fs::remove_file(temp_dir.join(format!("{}_audio.mp3", stem))).await.ok();
             }
         } else if let Some(vid) = extract_video_id_pub(&source_url) {
