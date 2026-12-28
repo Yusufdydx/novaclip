@@ -28,6 +28,16 @@ jobs:
       - name: Lowercase image prefix
         run: echo "IMAGE_PREFIX=$(echo 'ghcr.io/${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
+      # Fail fast with compiler errors in ~2 min (annotations readable via API)
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cargo check (API)
+        working-directory: ./backend
+        run: cargo check -p novaclip-api
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
