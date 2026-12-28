@@ -56,11 +56,30 @@ jobs:
             exit $code
           fi
 
+      - name: Set up Node
+        if: success()
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Frontend build check
+        if: success()
+        working-directory: ./frontend
+        run: |
+          set +e
+          npm ci 2>&1 | tee /tmp/frontend-build.log
+          npm run build 2>&1 | tee -a /tmp/frontend-build.log
+          code=${PIPESTATUS[0]}
+          exit $code
+
       - name: Publish cargo errors to branch
         if: failure()
         run: |
-          sed -e 's/\x1b\[[0-9;]*m//g' /tmp/cargo-check.log > /tmp/cargo-clean.log
+          sed -e 's/\x1b\[[0-9;]*m//g' /tmp/cargo-check.log > /tmp/cargo-clean.log 2>/dev/null || true
           grep -A8 "^error" /tmp/cargo-clean.log > CARGO_ERRORS.txt || tail -80 /tmp/cargo-clean.log > CARGO_ERRORS.txt
+          if [ -f /tmp/frontend-build.log ]; then
+            sed -e 's/\x1b\[[0-9;]*m//g' /tmp/frontend-build.log >> CARGO_ERRORS.txt
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add CARGO_ERRORS.txt
