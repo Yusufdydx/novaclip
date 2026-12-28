@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Mic, Sparkles, Scissors, Upload, X, ChevronUp, ChevronDown, Check } from "lucide-react";
+import { Mic, Sparkles, Scissors, Upload, X, ChevronUp, ChevronDown, Check, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { api, API_BASE } from "../lib/api";
 import LibraryPicker, { type LibraryClip } from "../components/LibraryPicker";
@@ -72,6 +72,8 @@ export default function Narrate() {
   const [dScript, setDScript] = useState("");
   const [dBranding, setDBranding] = useState(false); // CTA card: included, OFF by default (D12)
   const [dJobId, setDJobId] = useState("");
+  const [dRecent, setDRecent] = useState<any[]>([]);
+  const [dLoadError, setDLoadError] = useState("");
   const [dBusy, setDBusy] = useState("");
   const [dPlanning, setDPlanning] = useState(false);
   const [dRunSeq, setDRunSeq] = useState(0);
@@ -179,6 +181,67 @@ export default function Narrate() {
     return d;
   };
 
+  // --- Persist the Direct job across reloads (URL ?job= + localStorage) ---
+  const persistDirectJob = (id: string) => {
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set("job", id);
+      window.history.replaceState({}, "", u.toString());
+    } catch {}
+  };
+  const forgetDirectJob = () => {
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.delete("job");
+      window.history.replaceState({}, "", u.toString());
+    } catch {}
+    setDJobId(""); setDPlan(null); setDPlanning(false); setDLoadError("");
+  };
+  const refreshRecent = async () => {
+    try {
+      const r = await api.listTasks();
+      setDRecent((r.tasks || []).filter((t: any) => t.source_type === "narrate-direct" || t.source_type === "narrate"));
+    } catch {}
+  };
+  const openDirectJob = async (id: string) => {
+    setMode("direct");
+    persistDirectJob(id);
+    setDJobId(id);
+    setDLoadError("");
+    setDPlanning(true);
+    setDRunSeq((s) => s + 1);
+    try {
+      await fetchDirectPlan(id);
+    } catch (e: any) {
+      setDLoadError(e.message || "Failed to load your Direct job");
+      setDPlanning(false);
+      toast.error(e.message || "Failed to load Direct job");
+    }
+  };
+
+  // Restore the Direct job from the URL (?job= survives reload; the job
+  // itself lives in the DB — this is only a pointer, no job data stored here)
+  useEffect(() => {
+    try {
+      const urlJob = new URLSearchParams(window.location.search).get("job");
+      if (urlJob) {
+        setMode("direct");
+        setDJobId(urlJob);
+      }
+    } catch {}
+    refreshRecent();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (mode === "direct") {
+      refreshRecent();
+      const iv = setInterval(refreshRecent, 10000);
+      return () => clearInterval(iv);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
+
   // Poll plan while planning runs in the worker (stops at terminal/review states).
   // dRunSeq is bumped on every create/retry so polling RESTARTS for the new run
   // even when the job id is unchanged (the old bug: froze on the previous run).
@@ -191,7 +254,8 @@ export default function Narrate() {
         const st = d.task_status || d.status;
         if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) { stop = true; setDPlanning(false); }
         else setDPlanning(true);
-      } catch { /* keep polling; surfaced on next actions */ }
+        setDLoadError("");
+      } catch (e: any) { setDLoadError(e?.message || "Failed to load your Direct job — retrying…"); }
     };
     tick();
     const iv = setInterval(() => { if (!stop) tick(); else clearInterval(iv); }, 3000);
@@ -255,6 +319,9 @@ export default function Narrate() {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "Failed to create Direct job");
       setDJobId(d.task_id);
+      persistDirectJob(d.task_id);
+      setDLoadError("");
+      refreshRecent();
       setDPlan(null);
       setDPlanning(true);
       setDRunSeq((s) => s + 1);
@@ -587,6 +654,53 @@ export default function Narrate() {
 
       {mode === "direct" && (
         <div>
+          <div style={card}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "0.6rem" }}>
+              <label style={{ ...labelStyle, marginBottom: 0 }}>Recent Direct jobs <span style={{ color: "#888", fontWeight: 400 }}>(from your History — click to reopen)</span></label>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => refreshRecent()} style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem" }}><RefreshCw size={13} /> Refresh</button>
+            </div>
+            {dRecent.length === 0 ? (
+              <div style={{ fontSize: "0.82rem", color: "#888" }}>No Direct jobs yet — create one below and it will appear here (reload-safe).</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
+                {dRecent.map((t: any) => {
+                  const failed = t.status === "error" || t.status === "failed";
+                  const badgeBg = t.status === "completed" ? "#047857" : failed ? "#7f1d1d" : "#854d0e";
+                  return (
+                    <div key={t.id} style={{ display: "flex", alignItems: "center", gap: "0.6rem", background: t.id === dJobId ? "rgba(34,211,238,0.08)" : "#131318", border: `1px solid ${t.id === dJobId ? "rgba(34,211,238,0.4)" : "rgba(255,255,255,0.08)"}`, borderRadius: "8px", padding: "0.5rem 0.7rem" }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: "0.82rem", color: "#fff", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.source_title || t.source_url || t.id}</div>
+                        <div style={{ fontSize: "0.72rem", color: failed ? "#f87171" : "#888" }}>{t.status}{t.progress > 0 && t.status !== "completed" ? ` ${t.progress}%` : ""}{t.progress_message ? ` — ${t.progress_message}` : ""}{failed && t.error_message ? ` — ${String(t.error_message).slice(0, 120)}` : ""}</div>
+                      </div>
+                      <span style={{ fontSize: "0.68rem", fontWeight: 900, padding: "0.15rem 0.55rem", borderRadius: "999px", background: badgeBg, color: "#fff", textTransform: "uppercase", flexShrink: 0 }}>{t.status}</span>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => openDirectJob(t.id)} style={{ flexShrink: 0 }}>{t.id === dJobId ? "Open ✓" : "Open"}</button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {dJobId && !dPlan && !dLoadError && (
+            <div style={{ ...card, display: "flex", alignItems: "center", gap: "0.75rem" }}>
+              <span className="spinner" style={{ width: 20, height: 20, borderWidth: 3, flexShrink: 0 }} />
+              <div style={{ fontSize: "0.85rem", color: "#ccc" }}>Opening your Direct job… <span style={{ color: "#888" }}>Reload-safe: this job is saved in the database and linked in the page URL (?job=).</span></div>
+            </div>
+          )}
+
+          {dLoadError && (
+            <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
+              <label style={{ ...labelStyle, color: "#ef4444" }}>Couldn't load your Direct job</label>
+              <div style={{ fontSize: "0.82rem", color: "#fca5a5", wordBreak: "break-word", marginBottom: "0.6rem" }}>{dLoadError}</div>
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => openDirectJob(dJobId)}>Retry loading</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={forgetDirectJob}>Forget this job link</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => refreshRecent()}>Refresh recent jobs</button>
+              </div>
+              <div style={{ fontSize: "0.72rem", color: "#888", marginTop: "0.45rem" }}>Your job is safe in the database — pick it from “Recent Direct jobs” above if this link is stale.</div>
+            </div>
+          )}
+
           <div style={card}>
             <label style={labelStyle}><Mic size={15} color="#22d3ee" /> Direct · Paste a YouTube link, upload your voice — say “clip… clip… clip…” around each instruction</label>
             <p style={{ fontSize: "0.82rem", color: "#a1a1aa", marginBottom: "1rem" }}>
