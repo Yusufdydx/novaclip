@@ -1353,7 +1353,7 @@ fn apply_quoted_correction(words: &mut [DeepgramWord], correction: &str) {
         let hits = win.iter().zip(phrase_tokens.iter()).filter(|(s, m)| tokens_approx_equal(s, m)).count();
         if hits >= ((phrase_tokens.len() as f64) * 0.8).ceil() as usize {
             for (k, w) in words[start..start + phrase_tokens.len()].iter_mut().enumerate() {
-                let clean: String = phrase.split_whitespace().nth(k).unwrap_or("").trim_matches(|c: char| !c.is_alphanumeric());
+                let clean: String = phrase.split_whitespace().nth(k).unwrap_or("").trim_matches(|c: char| !c.is_alphanumeric()).to_string();
                 if !clean.is_empty() {
                     w.word = clean.clone();
                     if w.punctuated_word.is_some() { w.punctuated_word = Some(clean); }
