@@ -36,7 +36,25 @@ jobs:
 
       - name: Cargo check (API)
         working-directory: ./backend
-        run: cargo check -p novaclip-api
+        run: |
+          set +e
+          cargo check -p novaclip-api 2>&1 | tee /tmp/cargo-check.log
+          code=${PIPESTATUS[0]}
+          if [ $code -ne 0 ]; then
+            python3 - <<'PYEOF'
+          import re
+          txt = open('/tmp/cargo-check.log').read()
+          blocks = re.findall(r'^(error(?:\[|:).*?)(?=^error(?:\[|:)|\Z)', txt, re.M | re.S)
+          for b in blocks[:8]:
+              m = re.search(r'-->\s*([^\s]+):(\d+):(\d+)', b)
+              msg = ' '.join(b.strip().split())[:300]
+              if m:
+                  print(f"::error file={m.group(1)},line={m.group(2)},col={m.group(3)}::{msg}")
+              else:
+                  print(f"::error::{msg}")
+          PYEOF
+            exit $code
+          fi
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
