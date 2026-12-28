@@ -20,7 +20,9 @@ pub fn cookies_path(state: &AppState) -> PathBuf {
         }
     }
     let url = &state.config.database_url;
-    if let Some(rest) = url.strip_prefix("sqlite:///") {
+    // Strip only "sqlite://" so sqlite:///abs/path stays absolute (/abs/path)
+    // and sqlite://relative/path stays relative.
+    if let Some(rest) = url.strip_prefix("sqlite://") {
         let db_path = PathBuf::from(rest);
         if let Some(dir) = db_path.parent() {
             if !dir.as_os_str().is_empty() {

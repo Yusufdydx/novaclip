@@ -22,12 +22,14 @@ RUN cargo build --release -p novaclip-api
 # ---- Diet API runtime ----
 FROM debian:bookworm-slim AS api
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 libpq5 ca-certificates ffmpeg python3 curl \
+    libssl3 libpq5 ca-certificates ffmpeg python3 curl unzip \
     fonts-dejavu-core fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/* \
     && curl -L -o /usr/local/bin/yt-dlp \
         https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
-    && chmod +x /usr/local/bin/yt-dlp && yt-dlp --version
+    && chmod +x /usr/local/bin/yt-dlp && yt-dlp --version \
+    && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh \
+    && deno --version
 WORKDIR /app
 COPY --from=builder /build/target/release/novaclip-api ./
 COPY --from=builder /build/migrations ./migrations
