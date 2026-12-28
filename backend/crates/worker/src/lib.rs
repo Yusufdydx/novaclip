@@ -121,6 +121,7 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         task_id,
         url: task.source_url.clone(),
         source_type: task.source_type.clone(),
+        source_title: task.source_title.clone().unwrap_or_default(),
         aspect_ratio: task.aspect_ratio.clone(),
         num_clips: task.num_clips,
         font_family: task.font_family.clone(),
@@ -210,7 +211,17 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         process_studio_task(&db, &cfg, &output_dir, &task_id_str).await?;
         publish_studio_video_if_requested(&db, &cfg, &output_dir, &task_id_str).await;
     } else {
-        process_standard_task(&db, &cfg, &output_dir, &task_id_str).await?;
+        let std_result = process_standard_task(&db, &cfg, &output_dir, &task_id_str).await;
+        if std_result.is_err() && cfg.source_type != "upload" {
+            // Rule: failed jobs don't keep the downloaded source (it can be
+            // re-downloaded on resume). Successful jobs retain it while the
+            // task exists; task deletion removes it (see delete_task).
+            if let Some(vid) = pipeline::download::extract_video_id(&cfg.url) {
+                let _ = tokio::fs::remove_file(PathBuf::from(&cfg.temp_dir).join(format!("{}.mp4", vid))).await;
+                let _ = tokio::fs::remove_file(PathBuf::from(&cfg.temp_dir).join(format!("{}_audio.mp3", vid))).await;
+            }
+        }
+        std_result?;
     }
 
     sqlx::query(
@@ -312,7 +323,7 @@ async fn process_standard_task(
         originality::apply_originality_boost,
         translate::translate_words,
         dedup::{dedup_segments, timestamp_to_seconds},
-        download::{download_youtube, extract_audio, get_video_duration, resolve_upload_path},
+        download::{download_youtube, extract_audio, extract_video_id, fetch_video_title, get_video_duration, resolve_upload_path},
         transcribe::{
             build_transcript_for_prompt, speaker_segments_for_window, transcribe_audio,
         },
@@ -335,6 +346,35 @@ async fn process_standard_task(
     if check_cancelled(db, task_id_str).await {
         return Ok(());
     }
+
+    // Title slug for output filenames: real video title when available.
+    let title_slug = {
+        let mut effective_title = cfg.source_title.trim().to_string();
+        if cfg.source_type != "upload" && !cfg.url.starts_with("upload://") {
+            if let Some(t) = fetch_video_title(&cfg.url).await {
+                let _ = sqlx::query("UPDATE tasks SET source_title = ? WHERE id = ?")
+                    .bind(&t)
+                    .bind(task_id_str)
+                    .execute(db)
+                    .await;
+                effective_title = t;
+            }
+        }
+        if effective_title.is_empty()
+            || effective_title.starts_with("http")
+            || effective_title.starts_with("upload://")
+        {
+            if cfg.source_type == "upload" {
+                format!("upload-{}", &task_id_str[..8])
+            } else if let Some(vid) = extract_video_id(&cfg.url) {
+                crate::pipeline::clip::slugify_title(&vid)
+            } else {
+                format!("video-{}", &task_id_str[..8])
+            }
+        } else {
+            crate::pipeline::clip::slugify_title(&effective_title)
+        }
+    };
 
     let duration = get_video_duration(&video_path).await?;
     info!("Video duration: {:.1}s", duration);
@@ -423,6 +463,7 @@ async fn process_standard_task(
             &cfg.aspect_ratio,
             &task_id.to_string(),
             use_reframe,
+            &title_slug,
         )
         .await?;
 
@@ -544,6 +585,10 @@ async fn process_standard_task(
                 end_secs - start_secs,
                 out_width,
                 out_height,
+                &clip_for_captions
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
             )
             .await
             {
@@ -561,7 +606,11 @@ async fn process_standard_task(
         };
 
         let boosted_path = if cfg.originality_boost != "none" {
-            let boost_output = output_dir.join(format!("boost_{}_{}.mp4", i + 1, &task_id_str[..8]));
+            let stem = final_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("clip-{}", i + 1));
+            let boost_output = output_dir.join(format!("{}-boosted.mp4", stem));
             match apply_originality_boost(&final_path, &boost_output, &cfg.originality_boost).await {
                 Ok(()) => {
                     tokio::fs::remove_file(&final_path).await.ok();

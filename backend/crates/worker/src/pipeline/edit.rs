@@ -64,7 +64,20 @@ pub async fn get_clip(db: &DbPool, task_id: &str, clip_id: &str) -> Result<Gener
 
 fn sibling(path: &str, prefix: &str) -> PathBuf {
     let parent = Path::new(path).parent().unwrap_or(Path::new("."));
-    parent.join(format!("{}_{}.mp4", prefix, Uuid::new_v4().simple()))
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| prefix.to_string());
+    // "<slug>-clip01" + "trim" -> "<slug>-clip01-trim.mp4"; "merged" drops the clip suffix.
+    let base = if prefix == "merged" {
+        match stem.rsplit_once("-clip") {
+            Some((head, tail)) if tail.chars().all(|c| c.is_ascii_digit()) && !head.is_empty() => head.to_string(),
+            _ => stem.clone(),
+        }
+    } else {
+        stem
+    };
+    parent.join(format!("{}-{}.mp4", base, prefix))
 }
 
 fn utf8(path: &Path) -> Result<&str> {
@@ -200,8 +213,12 @@ pub async fn recaption(
     let (width, height) = probe_size(&base).await?;
     let output_dir = Path::new(&base).parent().unwrap_or(Path::new("."));
     let refs: Vec<&DeepgramWord> = words.iter().collect();
+    let base_stem = Path::new(&base)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     let mut output = burn_captions(
-        Path::new(&base), output_dir, &refs, 0.0, &style, None, clip.duration, width, height,
+        Path::new(&base), output_dir, &refs, 0.0, &style, None, clip.duration, width, height, &base_stem,
     )
     .await?;
 

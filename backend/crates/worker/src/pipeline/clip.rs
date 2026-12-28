@@ -3,6 +3,26 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 use crate::pipeline::dedup::timestamp_to_seconds;
 
+/// Filesystem-safe slug from a video title (lowercase, ASCII, max 60 chars).
+pub fn slugify_title(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 60 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.len() < 2 { "video".to_string() } else { slug }
+}
+
 /// Build FFmpeg crop/scale filter string for a given aspect ratio
 pub fn build_crop_filter(aspect_ratio: &str) -> String {
     match aspect_ratio {
@@ -34,6 +54,7 @@ pub async fn extract_clip(
     aspect_ratio: &str,
     task_id: &str,
     skip_crop: bool,
+    title_slug: &str,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(output_dir).await?;
 
@@ -45,7 +66,12 @@ pub async fn extract_clip(
         anyhow::bail!("Clip duration <= 0: {} - {}", start_time, end_time);
     }
 
-    let filename = format!("clip_{:02}_{}.mp4", clip_index + 1, &task_id[..8]);
+    let slug = if title_slug.trim().is_empty() {
+        format!("video-{}", &task_id[..8.min(task_id.len())])
+    } else {
+        title_slug.to_string()
+    };
+    let filename = format!("{}-clip{:02}.mp4", slug, clip_index + 1);
     let output_path = output_dir.join(&filename);
 
     info!("Extracting clip {} [{} - {}] ({:.1}s)", clip_index + 1, start_time, end_time, duration);

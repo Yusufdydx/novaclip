@@ -35,15 +35,7 @@ pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
     // Optional YouTube cookies (diet feature): if a cookies.txt exists
     // ($YOUTUBE_COOKIES_PATH, /app/data/cookies.txt, or data/cookies.txt),
     // pass it to yt-dlp — required for datacenter IPs that hit bot checks.
-    let cookies_file = std::env::var("YOUTUBE_COOKIES_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty() && Path::new(p.trim()).exists())
-        .or_else(|| {
-            ["/app/data/cookies.txt", "data/cookies.txt"]
-                .iter()
-                .find(|p| Path::new(p).exists())
-                .map(|p| p.to_string())
-        });
+    let cookies_file = cookies_file();
 
     let mut yt_args: Vec<String> = vec![
         "--format".into(), "bestvideo*+bestaudio/best".into(),
@@ -105,7 +97,43 @@ pub fn resolve_upload_path(url: &str, temp_dir: &str) -> PathBuf {
     Path::new(temp_dir).join("uploads").join(name)
 }
 
-fn extract_video_id(url: &str) -> Option<String> {
+/// Locate the optional YouTube cookies file, if present.
+pub fn cookies_file() -> Option<String> {
+    std::env::var("YOUTUBE_COOKIES_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty() && Path::new(p.trim()).exists())
+        .or_else(|| {
+            ["/app/data/cookies.txt", "data/cookies.txt"]
+                .iter()
+                .find(|p| Path::new(p).exists())
+                .map(|p| p.to_string())
+        })
+}
+
+/// Fetch a video's title via yt-dlp metadata (no download). None on failure.
+pub async fn fetch_video_title(url: &str) -> Option<String> {
+    let mut args: Vec<String> = vec![
+        "--print".into(), "title".into(),
+        "--no-playlist".into(),
+        "--no-warnings".into(),
+    ];
+    if let Some(cf) = cookies_file() {
+        args.push("--cookies".into());
+        args.push(cf);
+    }
+    args.push("--".into());
+    args.push(url.to_string());
+    let fut = tokio::process::Command::new("yt-dlp").args(&args).output();
+    match tokio::time::timeout(std::time::Duration::from_secs(60), fut).await {
+        Ok(Ok(o)) if o.status.success() => {
+            let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if t.is_empty() || t.len() > 300 { None } else { Some(t) }
+        }
+        _ => None,
+    }
+}
+
+pub fn extract_video_id(url: &str) -> Option<String> {
     if let Ok(parsed) = url::Url::parse(url) {
         if parsed.host_str() == Some("youtu.be") {
             return parsed.path_segments()?.next().map(|s| s.to_string());

@@ -903,13 +903,48 @@ async fn delete_task(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Capture source info before deleting the row, so files can be cleaned up.
+    let source: Option<(String, String)> = sqlx::query_as(
+        "SELECT source_url, source_type FROM tasks WHERE id = ?",
+    )
+    .bind(id.to_string())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
     sqlx::query("DELETE FROM tasks WHERE id = ?")
         .bind(id.to_string())
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
     tokio::fs::remove_dir_all(PathBuf::from(&state.config.output_dir).join(id.to_string())).await.ok();
+
+    // Delete the retained source file + extracted-audio sidecar internally.
+    if let Some((source_url, source_type)) = source {
+        let temp_dir = PathBuf::from(&state.config.temp_dir);
+        if source_url.starts_with("upload://") || source_type == "upload" {
+            let name = Path::new(source_url.strip_prefix("upload://").unwrap_or(&source_url))
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            if !name.is_empty() {
+                let p = temp_dir.join("uploads").join(&name);
+                tokio::fs::remove_file(&p).await.ok();
+                let stem = Path::new(&name).file_stem().unwrap_or_default().to_string_lossy();
+                tokio::fs::remove_file(temp_dir.join(format!("{}_audio.mp3", stem))).await.ok();
+            }
+        } else if let Some(vid) = extract_video_id_pub(&source_url) {
+            tokio::fs::remove_file(temp_dir.join(format!("{}.mp4", vid))).await.ok();
+            tokio::fs::remove_file(temp_dir.join(format!("{}_audio.mp3", vid))).await.ok();
+        }
+    }
     Ok(Json(json!({"message": "Task deleted"})))
+}
+
+fn extract_video_id_pub(url: &str) -> Option<String> {
+    novaclip_worker::pipeline::download::extract_video_id(url)
 }
 
 #[derive(Deserialize)]
@@ -1336,12 +1371,34 @@ async fn delete_clip(
     State(state): State<AppState>,
     Path((task_id, clip_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Capture file paths first so UI deletion also deletes files internally.
+    let files: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT file_path, clean_path FROM generated_clips WHERE id = ? AND task_id = ?",
+    )
+    .bind(clip_id.to_string())
+    .bind(task_id.to_string())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
     sqlx::query("DELETE FROM generated_clips WHERE id = ? AND task_id = ?")
         .bind(clip_id.to_string())
         .bind(task_id.to_string())
         .execute(&state.db)
         .await
         .ok();
+
+    if let Some((file_path, clean_path)) = files {
+        if !file_path.trim().is_empty() {
+            tokio::fs::remove_file(&file_path).await.ok();
+        }
+        if let Some(cp) = clean_path {
+            if !cp.trim().is_empty() && cp != file_path {
+                tokio::fs::remove_file(&cp).await.ok();
+            }
+        }
+    }
     Ok(Json(json!({"message": "Clip deleted"})))
 }
 

@@ -54,6 +54,7 @@ pub struct PipelineConfig {
     pub task_id: uuid::Uuid,
     pub url: String,
     pub source_type: String,
+    pub source_title: String,
     pub aspect_ratio: String,
     pub num_clips: i32,
     pub font_family: String,

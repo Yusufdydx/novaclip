@@ -74,7 +74,8 @@ async fn upload_video(
 
             return Ok(Json(json!({
                 "message": "Video uploaded",
-                "video_path": format!("upload://{}", unique_name)
+                "video_path": format!("upload://{}", unique_name),
+                "original_name": filename
             })));
         }
     }

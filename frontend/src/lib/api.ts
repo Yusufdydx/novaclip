@@ -84,7 +84,7 @@ export const api = {
   },
 
   async uploadVideo(file: File, onProgress?: (pct: number) => void) {
-    return new Promise<{ video_path: string }>((resolve, reject) => {
+    return new Promise<{ video_path: string; original_name?: string }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       const fd = new FormData();
       fd.append("video", file);

@@ -122,6 +122,7 @@ export default function Home() {
     setLoading(true);
     try {
       let sourceUrl = "";
+      let sourceTitle: string | undefined;
       if (tab === "url") {
         if (!url.trim()) { toast.error("Enter a YouTube URL"); setLoading(false); return; }
         sourceUrl = url.trim();
@@ -129,10 +130,12 @@ export default function Home() {
         if (!file) { toast.error("Select a video file"); setLoading(false); return; }
         const uploadResult = await api.uploadVideo(file, setUploadPct);
         sourceUrl = uploadResult.video_path;
+        sourceTitle = uploadResult.original_name || file.name;
       }
 
       const result = await api.createTask({
         url: sourceUrl,
+        source_title: sourceTitle,
         aspect_ratio: aspectRatio,
         num_clips: numClips,
         font_family: fontFamily,
@@ -185,11 +188,13 @@ export default function Home() {
 
     try {
       let sourceUrl = "";
+      let sourceTitle: string | undefined;
       if (tab === "url") {
         sourceUrl = url.trim();
       } else {
         const uploadResult = await api.uploadVideo(file!, setUploadPct);
         sourceUrl = uploadResult.video_path;
+        sourceTitle = uploadResult.original_name || file!.name;
       }
 
       const baseParams = fieldValue ? { ...chatParams, [fieldValue.field]: fieldValue.value } : chatParams;
@@ -201,7 +206,7 @@ export default function Home() {
 
       if (result.type === "ready") {
         setChatMessages(prev => [...prev, { role: "assistant", text: result.summary || "Creating your clips now..." }]);
-        const task = await api.createTask({ url: sourceUrl, ...result.params });
+        const task = await api.createTask({ url: sourceUrl, source_title: sourceTitle, ...result.params });
         toast.success("Task created! Processing started.");
         nav(`/task/${task.task_id}`);
         return;

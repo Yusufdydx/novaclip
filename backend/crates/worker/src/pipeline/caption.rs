@@ -207,10 +207,16 @@ pub async fn burn_captions(
     clip_duration: f64,
     width: u32,
     height: u32,
+    output_stem: &str,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(output_dir).await?;
     let ass_path = output_dir.join(format!("captions_{}.ass", uuid::Uuid::new_v4()));
-    let output_path = output_dir.join(format!("captioned_{}.mp4", uuid::Uuid::new_v4()));
+    let stem = if output_stem.trim().is_empty() {
+        format!("captioned-{}", uuid::Uuid::new_v4().simple())
+    } else {
+        format!("{}-captioned", output_stem.strip_suffix("-captioned").unwrap_or(output_stem))
+    };
+    let output_path = output_dir.join(format!("{}.mp4", stem));
     let y_pos = (height as f64 * style.position_y_frac) as u32;
 
     // Build ASS header

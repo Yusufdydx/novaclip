@@ -17,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
         task_id: uuid::Uuid::new_v4(),
         url: "".into(),
         source_type: "".into(),
+        source_title: "".into(),
         aspect_ratio: "".into(),
         num_clips: 1,
         font_family: "".into(),
