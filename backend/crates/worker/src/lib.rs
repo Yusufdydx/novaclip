@@ -200,6 +200,10 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         return pipeline::narrate::process_narrate_task(&db, &cfg, &output_dir, &task_id_str).await;
     }
 
+    if cfg.source_type == "narrate-direct" {
+        return pipeline::narrate_direct::process_narrate_direct_task(&db, &cfg, &output_dir, &task_id_str).await;
+    }
+
     if cfg.source_type == "agentic" {
         // NovaEdit fully manages its own status transitions (awaiting_approval / completed)
         return pipeline::nova_edit::process_nova_edit_task(&db, &cfg, &output_dir, &task_id_str).await;

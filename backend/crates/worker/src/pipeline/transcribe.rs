@@ -473,11 +473,31 @@ pub async fn diarize_words_local(
     Ok(())
 }
 
-/// Transcribe audio with Deepgram Nova-3
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepgramUtterance {
+    pub start: f64,
+    pub end: f64,
+    pub transcript: String,
+    pub confidence: f64,
+}
+
+/// Transcribe audio with Deepgram Nova-3 (plain variant; see `_ex` for utterances/keyterms)
 pub async fn transcribe_with_deepgram(
     audio_path: &Path,
     api_key: &str,
 ) -> Result<TimestampedTranscript> {
+    Ok(transcribe_with_deepgram_ex(audio_path, api_key, &[], false).await?.0)
+}
+
+/// Deepgram Nova-3 with optional keyterm boosting and utterance output.
+/// Word timestamps are always returned (the timing master for all cutting);
+/// utterances are only a sentence-grouping signal.
+pub async fn transcribe_with_deepgram_ex(
+    audio_path: &Path,
+    api_key: &str,
+    keyterms: &[String],
+    want_utterances: bool,
+) -> Result<(TimestampedTranscript, Vec<DeepgramUtterance>)> {
     info!("Transcribing with Deepgram Nova-3: {}", audio_path.display());
 
     let audio_bytes = tokio::fs::read(audio_path).await
@@ -485,9 +505,27 @@ pub async fn transcribe_with_deepgram(
     let file_size = audio_bytes.len();
     info!("Audio file size: {} bytes ({:.1} MB)", file_size, file_size as f64 / 1_048_576.0);
 
+    let mut url = reqwest::Url::parse("https://api.deepgram.com/v1/listen")
+        .context("Failed to build Deepgram URL")?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("model", "nova-3")
+            .append_pair("smart_format", "true")
+            .append_pair("punctuate", "true")
+            .append_pair("utterances", if want_utterances { "true" } else { "false" })
+            .append_pair("words", "true")
+            .append_pair("diarize_model", "latest")
+            .append_pair("language", "en");
+        for term in keyterms {
+            if !term.trim().is_empty() {
+                q.append_pair("keyterm", term.trim());
+            }
+        }
+    }
+
     let client = reqwest::Client::new();
     let response = client
-        .post("https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&punctuate=true&utterances=false&words=true&diarize_model=latest&language=en")
+        .post(url)
         .header("Authorization", format!("Token {}", api_key))
         .header("Content-Type", "audio/mpeg")
         .body(audio_bytes)
@@ -532,11 +570,27 @@ pub async fn transcribe_with_deepgram(
     let speakers: Vec<i32> = words.iter().filter_map(|w| w.speaker).collect();
     info!("Transcription complete: {} words, {:.1}s (diarized speakers: {:?})", words.len(), duration, speakers);
 
-    Ok(TimestampedTranscript {
+    let utterances: Vec<DeepgramUtterance> = if want_utterances {
+        json.pointer("/results/utterances")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|u| {
+                Some(DeepgramUtterance {
+                    start: u["start"].as_f64()?,
+                    end: u["end"].as_f64()?,
+                    transcript: u["transcript"].as_str().unwrap_or("").to_string(),
+                    confidence: u["confidence"].as_f64().unwrap_or(1.0),
+                })
+            }).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok((TimestampedTranscript {
         full_text,
         words,
         duration,
-    })
+    }, utterances))
 }
 
 /// Split transcript into 30-minute chunks with 2-minute overlap

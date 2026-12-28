@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Mic, Sparkles, Scissors, Upload, X, ChevronUp, ChevronDown, Check } from "lucide-react";
 import { toast } from "sonner";
@@ -57,6 +57,23 @@ export default function Narrate() {
   const [watermarkRef, setWatermarkRef] = useState("");
   const [watermarkName, setWatermarkName] = useState("");
   const [watermarkPos, setWatermarkPos] = useState("top_right");
+
+  // --- Direct mode ("clip clip clip") state ---
+  const [mode, setMode] = useState<"existing" | "direct">("existing");
+  const [dUrl, setDUrl] = useState("");
+  const [dQuality, setDQuality] = useState("1080");
+  const [dAspect, setDAspect] = useState("9:16");
+  const [dCrop, setDCrop] = useState("center");
+  const [dSubtitles, setDSubtitles] = useState(true);
+  const [dVoRef, setDVoRef] = useState("");
+  const [dVoName, setDVoName] = useState("");
+  const [dVoBusy, setDVoBusy] = useState(false);
+  const [dScript, setDScript] = useState("");
+  const [dBranding, setDBranding] = useState(false); // CTA card: included, OFF by default (D12)
+  const [dJobId, setDJobId] = useState("");
+  const [dBusy, setDBusy] = useState("");
+  const [dPlan, setDPlan] = useState<any>(null);
+  const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean }>>({});
 
   const moveClip = (idx: number, dir: -1 | 1) => {
     setClips((prev) => {
@@ -142,6 +159,178 @@ export default function Narrate() {
     } catch {
       toast.error("Watermark upload failed");
     }
+  };
+
+  const fmtDur = (s: number) => {
+    const t = Math.max(0, Math.round(s));
+    return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+  };
+
+  const fetchDirectPlan = async (jobId: string) => {
+    const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/plan`);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Failed to load plan");
+    setDPlan(d);
+    return d;
+  };
+
+  // Poll plan while planning runs in the worker (stops at terminal/review states)
+  useEffect(() => {
+    if (!dJobId || mode !== "direct") return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const d = await fetchDirectPlan(dJobId);
+        const st = d.task_status || d.status;
+        if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) stop = true;
+      } catch { /* keep polling; surfaced on next actions */ }
+    };
+    tick();
+    const iv = setInterval(() => { if (!stop) tick(); else clearInterval(iv); }, 3000);
+    return () => { stop = true; clearInterval(iv); };
+  }, [dJobId, mode]);
+
+  // Initialize per-evidence edits whenever a fresh EDL version arrives
+  useEffect(() => {
+    const segs = dPlan?.edl?.segments;
+    if (!Array.isArray(segs)) return;
+    const init: Record<number, { ss: number; es: number; crop: string; acked: boolean }> = {};
+    segs.filter((s: any) => s.type === "evidence").forEach((s: any) => {
+      init[s.instruction_index] = {
+        ss: s.start_sentence ?? 0,
+        es: s.end_sentence ?? 0,
+        crop: s.crop || "center",
+        acked: !!s.acked,
+      };
+    });
+    setEvEdits(init);
+  }, [dPlan?.edl_version, dPlan?.edl]);
+
+  const uploadDirectVo = async (file: File | null) => {
+    if (!file) return;
+    setDVoBusy(true);
+    try {
+      const res = await api.uploadVideo(file);
+      setDVoRef(res.video_path);
+      setDVoName(file.name);
+      toast.success("Narration audio uploaded");
+    } catch {
+      toast.error("Audio upload failed");
+    }
+    setDVoBusy(false);
+  };
+
+  const createDirectJob = async () => {
+    if (!dUrl.trim()) { toast.error("Paste a YouTube link first"); return; }
+    if (!dVoRef) { toast.error("Upload your narration recording first"); return; }
+    setDBusy("Starting analysis…");
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: dUrl.trim(),
+          vo_ref: dVoRef,
+          script_text: dScript || undefined,
+          source_quality: dQuality,
+          aspect_ratio: dAspect,
+          crop_position: dCrop,
+          add_subtitles: dSubtitles,
+          caption_template: "default",
+          caption_pos_x: 0.5,
+          caption_pos_y: 0.82,
+          gemini_key: localStorage.getItem("novaclip_gemini_key") || "",
+          deepgram_key: localStorage.getItem("novaclip_deepgram_key") || "",
+          branding: { enabled: dBranding, channel_name: channelName, channel_link: channelLink, website, cta_text: ctaText },
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "Failed to create Direct job");
+      setDJobId(d.task_id);
+      setDPlan(null);
+      toast.success("Direct job started — analyzing narration…");
+    } catch (e: any) {
+      toast.error(e.message || "Failed to start Direct job");
+    }
+    setDBusy("");
+  };
+
+  const saveDirectEdl = async (): Promise<boolean> => {
+    if (!dJobId || !dPlan?.edl) return false;
+    const sentences: any[] = Array.isArray(dPlan.source_sentences) ? dPlan.source_sentences : [];
+    const edl = JSON.parse(JSON.stringify(dPlan.edl));
+    let cursor = 0;
+    for (const seg of edl.segments) {
+      if (seg.type === "evidence") {
+        const ed = evEdits[seg.instruction_index];
+        if (ed) {
+          let ss = Math.max(0, Math.min(ed.ss, sentences.length - 1));
+          let es = Math.max(ss, Math.min(ed.es, sentences.length - 1));
+          // whole sentences only, hard cap 20s (D5): trim end sentence down
+          while (es > ss && sentences[es] && sentences[ss] && sentences[es].end - sentences[ss].start > 20) es -= 1;
+          seg.start_sentence = ss;
+          seg.end_sentence = es;
+          if (sentences[ss] && sentences[es]) {
+            seg.source_start = sentences[ss].start;
+            seg.source_end = Math.min(sentences[es].end, sentences[ss].start + 20);
+          }
+          seg.crop = ed.crop;
+          seg.acked = !!ed.acked;
+        }
+        seg.final_start = cursor;
+        cursor += Math.max(0, (seg.source_end ?? 0) - (seg.source_start ?? 0));
+      } else if (seg.type === "narration") {
+        seg.final_start = cursor;
+        cursor += Math.max(0, (seg.vo_end ?? 0) - (seg.vo_start ?? 0));
+      }
+    }
+    edl.estimated_duration = cursor;
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${dJobId}/edl`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ edl }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "Failed to save edit plan");
+      await fetchDirectPlan(dJobId);
+      return true;
+    } catch (e: any) {
+      toast.error(e.message || "Failed to save edit plan");
+      return false;
+    }
+  };
+
+  const renderDirect = async () => {
+    if (!dJobId) return;
+    setDBusy("Saving edit plan…");
+    if (!(await saveDirectEdl())) { setDBusy(""); return; }
+    setDBusy("Queuing render…");
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${dJobId}/render`, { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "Render refused");
+      toast.success("Rendering your Direct video!");
+      navigate(`/task/${dJobId}`);
+    } catch (e: any) {
+      toast.error(e.message || "Render refused");
+      await fetchDirectPlan(dJobId).catch(() => {});
+    }
+    setDBusy("");
+  };
+
+  const retryDirectPlan = async () => {
+    if (!dJobId) return;
+    setDBusy("Re-queuing analysis…");
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${dJobId}/plan`, { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "Retry failed");
+      toast.success("Analysis re-queued");
+    } catch (e: any) {
+      toast.error(e.message || "Retry failed");
+    }
+    setDBusy("");
   };
 
   const totalEst = useMemo(() => {
@@ -235,6 +424,12 @@ export default function Narrate() {
         </p>
       </div>
 
+      <div style={{ display: "flex", gap: "0.5rem", justifyContent: "center", marginBottom: "1.5rem", flexWrap: "wrap" }}>
+        <button type="button" onClick={() => setMode("existing")} className="btn btn-sm" style={{ background: mode === "existing" ? "#22d3ee" : "#131318", color: mode === "existing" ? "#000" : "#ccc", border: "1px solid rgba(255,255,255,0.15)", fontWeight: 700 }}>From existing clips</button>
+        <button type="button" onClick={() => setMode("direct")} className="btn btn-sm" style={{ background: mode === "direct" ? "#22d3ee" : "#131318", color: mode === "direct" ? "#000" : "#ccc", border: "1px solid rgba(255,255,255,0.15)", fontWeight: 700 }}>Direct — paste link + your voice</button>
+      </div>
+
+      {mode === "existing" && (<>
       <div style={card}>
         <label style={labelStyle}><Scissors size={15} color="#22d3ee" /> 1 · Pick clips (from any job — Clipper, Studio, B-roll)</label>
         <LibraryPicker mode="multiple" value={clips.map((c) => c.clip_id)} onChange={(_ids, cs) => setClips(cs)} placeholder="Search clips by video title or hook…" />
@@ -344,6 +539,119 @@ export default function Narrate() {
           <Mic size={16} /> {rendering ? "Starting…" : "Render narrated compilation"}
         </button>
       </div>
+      </>)}
+
+      {mode === "direct" && (
+        <div>
+          <div style={card}>
+            <label style={labelStyle}><Mic size={15} color="#22d3ee" /> Direct · Paste a YouTube link, upload your voice — say “clip… clip… clip…” around each instruction</label>
+            <p style={{ fontSize: "0.82rem", color: "#a1a1aa", marginBottom: "1rem" }}>
+              Record your narration in one take. Wherever you say <b style={{ color: "#fff" }}>clip… clip… clip…</b>, everything until the next
+              clip… clip… clip… is an instruction to the AI (e.g. “check where he says…”) — it is cut out of your audio and replaced by the exact
+              source moment. Everything outside the markers is your narration. Speak the marker as three separated words.
+            </p>
+            <input className="input" placeholder="YouTube link — https://www.youtube.com/watch?v=…" value={dUrl} onChange={(e) => setDUrl(e.target.value)} style={{ width: "100%", fontSize: "0.85rem", marginBottom: "0.75rem" }} />
+            <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", alignItems: "center", marginBottom: "0.75rem" }}>
+              <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Source quality</label>
+              <select value={dQuality} onChange={(e) => setDQuality(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
+                <option value="1080">Up to 1080p (recommended)</option>
+                <option value="720">Up to 720p (smallest)</option>
+                <option value="best">Best available (largest)</option>
+              </select>
+              <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Aspect</label>
+              <select value={dAspect} onChange={(e) => setDAspect(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
+                <option value="9:16">9:16</option><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="4:3">4:3</option>
+              </select>
+              <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Crop</label>
+              <select value={dCrop} onChange={(e) => setDCrop(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
+                <option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
+              </select>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.78rem", color: "#aaa", fontWeight: 700, cursor: "pointer" }}>
+                <input type="checkbox" checked={dSubtitles} onChange={(e) => setDSubtitles(e.target.checked)} style={{ accentColor: "var(--accent)" }} /> Burn subtitles (yours + source, merged)
+              </label>
+            </div>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.82rem", color: "#22d3ee", cursor: "pointer", fontWeight: 700, marginBottom: "0.75rem" }}>
+              <Upload size={14} /> {dVoBusy ? "Uploading…" : dVoRef ? `Recording attached ✓ ${dVoName}` : "Upload narration audio (one take)"}
+              <input type="file" accept="audio/*,video/*" hidden onChange={(e) => uploadDirectVo(e.target.files?.[0] || null)} />
+            </label>
+            <label style={labelStyle}>Script you recorded from (optional — cleans names/numbers in AI matching + subtitles; audio timestamps always rule)</label>
+            <textarea className="input" rows={4} value={dScript} onChange={(e) => setDScript(e.target.value)} placeholder="Paste the exact script you read from (including your clip… clip… clip… markers)…" style={{ width: "100%", fontSize: "0.85rem", marginBottom: "0.75rem" }} />
+            <label style={{ ...labelStyle, cursor: "pointer" }}>
+              <input type="checkbox" checked={dBranding} onChange={(e) => setDBranding(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
+              Outro branding card (off by default — uses the channel details from the other mode)
+            </label>
+            <button type="button" onClick={createDirectJob} disabled={!!dBusy} className="btn btn-primary" style={{ marginTop: "0.5rem", background: "var(--accent)", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+              <Sparkles size={16} /> {dBusy || "Analyze narration"}
+            </button>
+            {dBranding && <p style={{ fontSize: "0.75rem", color: "#888", marginTop: "0.5rem" }}>Branding details are saved from “From existing clips” mode.</p>}
+          </div>
+
+          {dPlan?.provider_error && (
+            <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
+              <label style={{ ...labelStyle, color: "#ef4444" }}>AI / provider error — stage: {dPlan.provider_error.stage || "unknown"} (full text, uncut)</label>
+              <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "0.75rem", color: "#fca5a5", maxHeight: "220px", overflow: "auto", margin: 0 }}>{String(dPlan.provider_error.error || "")}</pre>
+              <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem", flexWrap: "wrap" }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { navigator.clipboard?.writeText(String(dPlan.provider_error.error || "")); toast.success("Error copied"); }}>Copy error</button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={retryDirectPlan} disabled={!!dBusy}>Retry analysis</button>
+              </div>
+            </div>
+          )}
+
+          {Array.isArray(dPlan?.defects) && dPlan.defects.length > 0 && (
+            <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
+              <label style={{ ...labelStyle, color: "#ef4444" }}>Fix your recording ({dPlan.defects.filter((d: any) => d.blocking).length} blocking)</label>
+              {dPlan.defects.map((d: any, i: number) => (
+                <div key={i} style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "8px", padding: "0.5rem 0.7rem", marginBottom: "0.4rem", fontSize: "0.8rem", color: "#ddd" }}>
+                  <b style={{ color: "#ef4444" }}>{d.code}</b> — {d.message}
+                  {d.say_exactly && <div style={{ marginTop: "0.25rem", color: "#fbbf24" }}>Say exactly: “{d.say_exactly}” at that point, then re-upload / retry.</div>}
+                </div>
+              ))}
+              <button type="button" className="btn btn-secondary btn-sm" onClick={retryDirectPlan} disabled={!!dBusy} style={{ marginTop: "0.25rem" }}>Retry analysis</button>
+            </div>
+          )}
+
+          {dPlan?.edl && (
+            <div style={card}>
+              <label style={labelStyle}><Check size={15} color="#22d3ee" /> Review the edit plan — estimated final duration: <b style={{ color: "#fff" }}>{fmtDur(dPlan.edl.estimated_duration || 0)}</b> ({Math.round(dPlan.edl.estimated_duration || 0)}s)</label>
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
+                {dPlan.edl.segments.filter((s: any) => s.type === "evidence").map((s: any) => {
+                  const ed = evEdits[s.instruction_index] || { ss: s.start_sentence ?? 0, es: s.end_sentence ?? 0, crop: s.crop || "center", acked: !!s.acked };
+                  const setEd = (patch: Partial<typeof ed>) => setEvEdits((p) => ({ ...p, [s.instruction_index]: { ...ed, ...patch } }));
+                  const dur = Math.max(0, (s.source_end ?? 0) - (s.source_start ?? 0));
+                  const lowConf = (s.confidence ?? 1) < 0.65;
+                  return (
+                    <div key={s.instruction_index} style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "8px", padding: "0.6rem 0.75rem" }}>
+                      <div style={{ fontSize: "0.8rem", color: "#fff", fontWeight: 700 }}>#{s.instruction_index + 1} · {fmtDur(s.source_start || 0)} → {fmtDur(s.source_end || 0)} ({dur.toFixed(1)}s)</div>
+                      <div style={{ fontSize: "0.78rem", color: "#aaa", marginTop: "0.25rem" }}>You said: “{(s.instruction_text || "").slice(0, 140)}”</div>
+                      <div style={{ fontSize: "0.78rem", color: "#ddd", marginTop: "0.2rem" }}>AI found: “{(s.matched_text || "").slice(0, 180)}”</div>
+                      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center", marginTop: "0.45rem", fontSize: "0.75rem", color: "#aaa" }}>
+                        <span style={{ color: lowConf ? "#ef4444" : "#4ade80", fontWeight: 700 }}>Confidence {Math.round((s.confidence ?? 0) * 100)}%</span>
+                        {Array.isArray(s.flags) && s.flags.map((f: string) => <span key={f} style={{ background: "rgba(251,191,36,0.15)", color: "#fbbf24", borderRadius: "6px", padding: "0.1rem 0.4rem", fontWeight: 700 }}>{f}</span>)}
+                        <label>Sentences <input type="number" value={ed.ss} onChange={(e) => setEd({ ss: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /> → <input type="number" value={ed.es} onChange={(e) => setEd({ es: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /></label>
+                        <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
+                        {lowConf && (
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", cursor: "pointer", fontWeight: 700, color: "#fbbf24" }}>
+                            <input type="checkbox" checked={ed.acked} onChange={(e) => setEd({ acked: e.target.checked })} style={{ accentColor: "var(--accent)" }} /> I reviewed this low-confidence match
+                          </label>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <button type="button" onClick={renderDirect} disabled={!!dBusy} className="btn btn-primary" style={{ marginTop: "1rem", background: "var(--accent)", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                <Mic size={16} /> {dBusy || "Save edits & render Direct video"}
+              </button>
+            </div>
+          )}
+
+          {!dPlan?.edl && dJobId && !dPlan?.provider_error && (
+            <div style={card}>
+              <div style={{ fontSize: "0.85rem", color: "#ccc" }}>Analyzing… status: <b style={{ color: "#fff" }}>{dPlan?.task_status || dPlan?.status || "queued"}</b>{dPlan?.progress_message ? ` — ${dPlan.progress_message}` : ""}</div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

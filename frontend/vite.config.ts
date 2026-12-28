@@ -19,6 +19,8 @@ export default defineConfig({
       "/studio/": "http://localhost:8000",
       "/youtube/": "http://localhost:8000",
       "/mcp": "http://localhost:8000",
+      "/narrate/": "http://localhost:8000",
+      "/narrate-direct/": "http://localhost:8000",
     },
   },
   // Tauri expects the dev server to be available quickly; disable HMR overlay clash

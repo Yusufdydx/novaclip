@@ -15,6 +15,7 @@ pub mod wavespeed;
 pub mod uploadpost;
 pub mod nova_edit;
 pub mod narrate;
+pub mod narrate_direct;
 pub mod repurpose;
 pub mod paths;
 pub mod edit;

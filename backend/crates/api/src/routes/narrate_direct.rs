@@ -1,0 +1,325 @@
+use axum::{
+    extract::{Path, State},
+    routing::{get, patch, post},
+    Json, Router,
+};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+pub fn narrate_direct_router() -> Router<AppState> {
+    Router::new()
+        .route("/narrate-direct/jobs", post(create_job))
+        .route("/narrate-direct/jobs/{id}/plan", get(get_plan).post(retry_plan))
+        .route("/narrate-direct/jobs/{id}/edl", patch(patch_edl))
+        .route("/narrate-direct/jobs/{id}/render", post(render_job))
+}
+
+#[derive(Deserialize)]
+struct CreateJobRequest {
+    url: String,
+    /// upload:// ref from POST /media/upload (field "video"), or a bare filename.
+    vo_ref: String,
+    script_text: Option<String>,
+    source_quality: Option<String>,
+    aspect_ratio: Option<String>,
+    crop_position: Option<String>,
+    add_subtitles: Option<bool>,
+    caption_template: Option<String>,
+    font_family: Option<String>,
+    font_size: Option<i32>,
+    font_color: Option<String>,
+    highlight_color: Option<String>,
+    caption_animation: Option<String>,
+    caption_pos_x: Option<f64>,
+    caption_pos_y: Option<f64>,
+    gemini_key: Option<String>,
+    deepgram_key: Option<String>,
+    branding: Option<Value>,
+}
+
+async fn create_job(
+    State(state): State<AppState>,
+    Json(req): Json<CreateJobRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let url = req.url.trim().to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "url must be an http(s) YouTube link"}))));
+    }
+    if req.vo_ref.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "vo_ref is required (upload the narration audio via /media/upload first)"}))));
+    }
+    let aspect_ratio = match req.aspect_ratio.as_deref() {
+        Some("1:1") => "1:1",
+        Some("16:9") => "16:9",
+        Some("4:3") => "4:3",
+        Some("original") => "original",
+        _ => "9:16",
+    };
+    let crop_position = match req.crop_position.as_deref() {
+        Some("left") => "left",
+        Some("right") => "right",
+        _ => "center",
+    };
+    let source_quality = match req.source_quality.as_deref() {
+        Some("720") => "720",
+        Some("1080") => "1080",
+        _ => "best",
+    };
+    let task_id = Uuid::new_v4();
+    let id_str = task_id.to_string();
+    let gemini_key = req.gemini_key.clone().filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| state.config.gemini_api_key.clone());
+    let deepgram_key = req.deepgram_key.clone().filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| state.config.deepgram_api_key.clone());
+
+    sqlx::query(
+        r#"INSERT INTO tasks
+           (id, source_url, source_title, source_type, aspect_ratio, crop_position, source_quality,
+            num_clips, font_family, font_size, font_color, caption_template, add_subtitles,
+            include_broll, processing_mode, cut_long_pauses, pause_threshold_ms, remove_filler_words,
+            filtered_words, gemini_api_key, deepgram_api_key, stt_provider, auto_vertical_reframe,
+            reframe_preset, reframe_frame_skip, reframe_layout, speaker_active_switch, split_divider,
+            originality_boost, translate_language, highlight_color, caption_animation, auto_emojis,
+            watermark_position, watermark_opacity, llm_provider, caption_pos_x, caption_pos_y)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
+    )
+    .bind(&id_str)
+    .bind(&url)
+    .bind(&url)
+    .bind("narrate-direct")
+    .bind(aspect_ratio)
+    .bind(crop_position)
+    .bind(source_quality)
+    .bind(1i32)
+    .bind(req.font_family.as_deref().unwrap_or("THEBOLDFONT"))
+    .bind(req.font_size.unwrap_or(80).clamp(12, 200))
+    .bind(req.font_color.as_deref().unwrap_or("#FFFFFF"))
+    .bind(req.caption_template.as_deref().unwrap_or("default"))
+    .bind(if req.add_subtitles.unwrap_or(true) { 1 } else { 0 })
+    .bind(0)
+    .bind("fast")
+    .bind(0)
+    .bind(900)
+    .bind(0)
+    .bind("[]")
+    .bind(&gemini_key)
+    .bind(&deepgram_key)
+    .bind("deepgram")
+    .bind(0)
+    .bind("")
+    .bind(1)
+    .bind("")
+    .bind(0)
+    .bind(0)
+    .bind("none")
+    .bind("")
+    .bind(req.highlight_color.as_deref().unwrap_or("#FFE000"))
+    .bind(req.caption_animation.as_deref().unwrap_or("word_pop"))
+    .bind(0)
+    .bind("top_right")
+    .bind(0.8f64)
+    .bind("gemini-3.1-flash-lite")
+    .bind(req.caption_pos_x.unwrap_or(0.5).clamp(0.05, 0.95))
+    .bind(req.caption_pos_y.unwrap_or(-1.0))
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+
+    sqlx::query(
+        "INSERT INTO narrate_direct_plans (task_id, vo_path, script_text, branding_json, status) VALUES (?, ?, ?, ?, 'planning')",
+    )
+    .bind(&id_str)
+    .bind(req.vo_ref.trim())
+    .bind(req.script_text.as_deref().unwrap_or(""))
+    .bind(req.branding.as_ref().map(|b| serde_json::to_string(b).unwrap_or_default()).unwrap_or_else(|| "{}".to_string()))
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+
+    match state.job_tx.send(task_id).await {
+        Ok(()) => Ok(Json(json!({"task_id": id_str, "message": "Direct narration job created and queued"}))),
+        Err(_) => Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"})))),
+    }
+}
+
+type PlanRowOut = (
+    Option<String>, Option<String>, Option<String>, Option<String>, Option<String>,
+    Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>,
+    i64,
+);
+
+async fn load_side(state: &AppState, id: &str) -> Result<PlanRowOut, (StatusCode, Json<Value>)> {
+    sqlx::query_as(
+        "SELECT status, source_path, vo_path, source_sentences_json, script_alignment_json, segment_plan_json, defects_json, matches_json, edl_json, provider_error_json, script_text, edl_version FROM narrate_direct_plans WHERE task_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Direct job not found"}))))
+}
+
+fn parse_json(s: &Option<String>) -> Value {
+    s.as_deref()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .unwrap_or(Value::Null)
+}
+
+async fn get_plan(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (status, _source_path, _vo_path, sentences, alignment, segment_plan, defects, matches, edl, provider_error, _script, edl_version) =
+        load_side(&state, &id).await?;
+    let task: Option<(String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT status, progress, progress_message FROM tasks WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let (task_status, progress, progress_message) = task.unwrap_or_default();
+    Ok(Json(json!({
+        "task_id": id,
+        "status": status,
+        "task_status": task_status,
+        "progress": progress,
+        "progress_message": progress_message,
+        "edl_version": edl_version,
+        "source_sentences": parse_json(&sentences),
+        "script_alignment": parse_json(&alignment),
+        "segment_plan": parse_json(&segment_plan),
+        "defects": parse_json(&defects),
+        "matches": parse_json(&matches),
+        "edl": parse_json(&edl),
+        "provider_error": parse_json(&provider_error),
+    })))
+}
+
+#[derive(Deserialize)]
+struct PatchEdlRequest {
+    edl: Value,
+}
+
+async fn patch_edl(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchEdlRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.edl["segments"].as_array().is_none() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "edl.segments array is required"}))));
+    }
+    // validate evidence ranges are sane (whole sentences live worker-side;
+    // here we only enforce ordering + the 20s cap on stored ranges)
+    if let Some(segs) = req.edl["segments"].as_array() {
+        for seg in segs {
+            if seg["type"] == "evidence" {
+                let st = seg["source_start"].as_f64().unwrap_or(0.0);
+                let en = seg["source_end"].as_f64().unwrap_or(0.0);
+                if en <= st {
+                    return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "evidence segment end must be after start"}))));
+                }
+                if en - st > 20.0 {
+                    return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "evidence segment exceeds the 20s cap"}))));
+                }
+            }
+        }
+    }
+    let _ = load_side(&state, &id).await?;
+    let updated = sqlx::query(
+        "UPDATE narrate_direct_plans SET edl_json=?, edl_version=edl_version+1, status='ready', updated_at=datetime('now') WHERE task_id=? RETURNING edl_version",
+    )
+    .bind(serde_json::to_string(&req.edl).unwrap_or_default())
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    use sqlx::Row;
+    let version: i64 = updated.try_get("edl_version").unwrap_or(0);
+    Ok(Json(json!({"task_id": id, "edl_version": version, "message": "EDL updated"})))
+}
+
+async fn enqueue_render(state: &AppState, id: &str) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (_status, _sp, _vp, _sent, _align, _segplan, defects, _matches, edl_raw, _perr, _script, _ver) =
+        load_side(state, id).await?;
+    let defects_v = parse_json(&defects);
+    if let Some(arr) = defects_v.as_array() {
+        if arr.iter().any(|d| d["blocking"].as_bool() == Some(true)) {
+            return Err((StatusCode::CONFLICT, Json(json!({
+                "error": "Blocking defects present — fix the recording (needs_rerecord) before rendering",
+                "defects": defects_v,
+            }))));
+        }
+    }
+    let edl_v = parse_json(&edl_raw);
+    if let Some(segs) = edl_v["segments"].as_array() {
+        let unacked: Vec<Value> = segs.iter()
+            .filter(|s| s["type"] == "evidence")
+            .filter(|s| s["confidence"].as_f64().unwrap_or(1.0) < 0.65 && s["acked"].as_bool() != Some(true))
+            .map(|s| s["instruction_index"].clone())
+            .collect();
+        if !unacked.is_empty() {
+            return Err((StatusCode::CONFLICT, Json(json!({
+                "error": "Unacknowledged low-confidence evidence segments must be reviewed first",
+                "unacked_instructions": unacked,
+            }))));
+        }
+    } else {
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "No EDL yet — run planning first"}))));
+    }
+    sqlx::query(
+        "UPDATE narrate_direct_plans SET status='render', updated_at=datetime('now') WHERE task_id=?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    sqlx::query(
+        "UPDATE tasks SET status='queued', progress=0, progress_message='Rendering…', cancel_requested=0, error_message=NULL, completed_at=NULL, updated_at=datetime('now') WHERE id=?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let uid: Uuid = id.parse().map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid task id"}))))?;
+    state.job_tx.send(uid).await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;
+    Ok(Json(json!({"task_id": id, "message": "Render queued"})))
+}
+
+async fn render_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    enqueue_render(&state, &id).await
+}
+
+async fn retry_plan(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _ = load_side(&state, &id).await?;
+    sqlx::query(
+        "UPDATE narrate_direct_plans SET status='planning', provider_error_json=NULL, updated_at=datetime('now') WHERE task_id=?",
+    )
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    sqlx::query(
+        "UPDATE tasks SET status='queued', progress=0, progress_message='Re-planning…', cancel_requested=0, error_message=NULL, completed_at=NULL, updated_at=datetime('now') WHERE id=?",
+    )
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let uid: Uuid = id.parse().map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid task id"}))))?;
+    state.job_tx.send(uid).await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;
+    Ok(Json(json!({"task_id": id, "message": "Planning re-queued"})))
+}
