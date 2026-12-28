@@ -367,6 +367,7 @@ async fn create_task(
         Some("left") => "left",
         Some("right") => "right",
         Some("auto") => "auto",
+        Some("ai") => "ai",
         _ => "center",
     }
     .to_string();

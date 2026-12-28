@@ -19,6 +19,7 @@ pub mod narrate_direct;
 pub mod repurpose;
 pub mod paths;
 pub mod edit;
+pub mod ai_crop;
 
 use serde::{Deserialize, Serialize};
 

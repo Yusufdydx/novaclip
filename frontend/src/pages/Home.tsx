@@ -49,7 +49,7 @@ export default function Home() {
   const [dragOver, setDragOver] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [aspectRatio, setAspectRatio] = useState("9:16");
-  const [cropPosition, setCropPosition] = useState("center");
+  const [cropPosition, setCropPosition] = useState("ai");
   const [sourceQuality, setSourceQuality] = useState("best");
   const [captionPos, setCaptionPos] = useState({ x: 0.5, y: 0.82 });
   const [showCaptionDrag, setShowCaptionDrag] = useState(false);
@@ -589,8 +589,9 @@ export default function Home() {
                       {/* Crop Position (static slice of the frame) */}
                       <div style={{ marginBottom: "0.85rem" }}>
                         <span style={{ display: "block", fontSize: "0.72rem", color: "#aaa", marginBottom: "0.45rem", fontWeight: 700, textAlign: "center" }}>Crop Position (which slice of the frame to keep)</span>
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: "0.35rem" }}>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr 1fr", gap: "0.35rem" }}>
                           {([
+                            { id: "ai", label: "AI (Recommended)" },
                             { id: "auto", label: "Auto (Rotate)" },
                             { id: "left", label: "Left" },
                             { id: "center", label: "Center" },
@@ -613,7 +614,7 @@ export default function Home() {
                           ))}
                         </div>
                         <span style={{ display: "block", fontSize: "0.7rem", color: "#888", marginTop: "0.35rem", textAlign: "center", lineHeight: 1.3 }}>
-                          Auto rotates Left → Center → Right per clip (no face-tracking). Pick Left/Right when the speaker sits off-center. You can also adjust per clip later on the task page.
+                          AI looks at 3 screenshots per clip (start/middle/end) and follows the subject automatically — needs the Gemini key; if AI is unavailable the task pauses with placed clips saved. Auto rotates Left → Center → Right per clip. You can also adjust per clip later on the task page.
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem" }}>
                           <span style={{ fontSize: "0.72rem", color: "#aaa", fontWeight: 700, flexShrink: 0 }}>Source quality</span>

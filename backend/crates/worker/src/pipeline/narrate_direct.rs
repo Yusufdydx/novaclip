@@ -459,6 +459,36 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// P8 AI crop for one evidence bracket: 3 screenshots -> Gemini -> keyframes.
+/// On failure (after ai_crop's internal retries) stores the provider error and
+/// bails — the task pauses; brackets already checkpointed in matches_json
+/// (including their AI crops) are reused on resume, never re-billed.
+async fn ai_place_evidence(
+    db: &DbPool,
+    cfg: &PipelineConfig,
+    task_id_str: &str,
+    source_path: &Path,
+    work_dir: &Path,
+    st: f64,
+    en: f64,
+    ii: usize,
+    total: usize,
+) -> Result<Vec<(f64, f64)>> {
+    emit_progress(db, task_id_str, 50 + ((ii * 30 / total.max(1)) as i32), &format!("AI placing crop for moment {} of {}…", ii + 1, total), "processing").await;
+    match crate::pipeline::ai_crop::ai_crop_keyframes(cfg, source_path, st, en, work_dir).await {
+        Ok(kfs) => Ok(kfs),
+        Err(e) => {
+            let msg = format!("AI crop failed for moment {}: {} — completed moments are saved; retry to resume", ii + 1, e);
+            store_provider_error(db, task_id_str, "ai_crop", &msg).await;
+            bail!("{}", msg)
+        }
+    }
+}
+
+fn ai_kfs_to_json(kfs: &[(f64, f64)]) -> Value {
+    json!(kfs.iter().map(|(t, x)| json!({"t": t, "x_frac": x})).collect::<Vec<_>>())
+}
+
 async fn store_provider_error(db: &DbPool, task_id: &str, stage: &str, error: &str) {
     let payload = json!({"stage": stage, "error": error, "at_unix": unix_now()});
     let _ = sqlx::query(
@@ -1138,6 +1168,23 @@ instruction_index: None,
                 evidence_ranges.push((st, en));
                 iv.evidence = Some((ss, es, st, en, hard, conf, matched));
                 match_notes.push(m.clone());
+                // P8: checkpointed match without an AI crop = a previous run
+                // paused on this bracket's AI call. Place it now (only this
+                // segment's 3 screenshots are re-sent); others stay saved.
+                if crate::pipeline::ai_crop::ai_crop_applicable(cfg)
+                    && m.get("crop_keyframes").and_then(|c| c.as_array()).map(|a| a.is_empty()).unwrap_or(true)
+                {
+                    let kfs = ai_place_evidence(db, cfg, task_id_str, &source_path, output_dir, st, en, ii, total_intervals).await?;
+                    if let Some(entry) = match_notes.last_mut() {
+                        entry["crop_keyframes"] = ai_kfs_to_json(&kfs);
+                        entry["crop_source"] = json!("ai");
+                    }
+                    let _ = sqlx::query("UPDATE narrate_direct_plans SET matches_json=?, updated_at=datetime('now') WHERE task_id=?")
+                        .bind(serde_json::to_string(&match_notes).unwrap_or_default())
+                        .bind(task_id_str)
+                        .execute(db)
+                        .await;
+                }
                 continue;
             }
             match_notes.retain(|m| !(m["instruction_index"].as_u64() == Some(ii as u64) && !m["source_start"].is_number()));
@@ -1202,6 +1249,24 @@ instruction_index: Some(ii),
                 .bind(task_id_str)
                 .execute(db)
                 .await;
+            // P8 AI crop for this bracket (evidence only; narration slices keep
+            // static crop). Runs AFTER the match checkpoint above, so an AI
+            // failure pauses with the Call-B match saved — resume reuses the
+            // match and re-sends only this segment's 3 screenshots.
+            if crate::pipeline::ai_crop::ai_crop_applicable(cfg) {
+                if let Some(ev) = &iv.evidence {
+                    let kfs = ai_place_evidence(db, cfg, task_id_str, &source_path, output_dir, ev.2, ev.3, ii, total_intervals).await?;
+                    if let Some(entry) = match_notes.iter_mut().find(|m| m["instruction_index"].as_u64() == Some(ii as u64) && m["source_start"].is_number()) {
+                        entry["crop_keyframes"] = ai_kfs_to_json(&kfs);
+                        entry["crop_source"] = json!("ai");
+                    }
+                    let _ = sqlx::query("UPDATE narrate_direct_plans SET matches_json=?, updated_at=datetime('now') WHERE task_id=?")
+                        .bind(serde_json::to_string(&match_notes).unwrap_or_default())
+                        .bind(task_id_str)
+                        .execute(db)
+                        .await;
+                }
+            }
         }
     }
 
@@ -1233,7 +1298,7 @@ instruction_index: Some(ii),
                 let flags = match_notes.iter()
                     .find(|m| m["instruction_index"] == json!(ni))
                     .and_then(|m| m["flags"].as_array()).cloned().unwrap_or_default();
-                segments.push(json!({
+                let mut ev_seg = json!({
                     "type": "evidence", "instruction_index": ni,
                     "instruction_text": iv.instr_text,
                     "start_sentence": ss, "end_sentence": es,
@@ -1242,7 +1307,16 @@ instruction_index: Some(ii),
                     "crop": resolve_crop_position(&cfg.crop_position, ni), "confidence": conf,
                     "matched_text": matched,
                     "flags": flags, "acked": false
-                }));
+                });
+                // P8: AI-placed crop from the bracket checkpoint (if any) —
+                // render_direct prefers crop_keyframes over the static crop.
+                if let Some(m) = match_notes.iter().find(|m| m["instruction_index"].as_u64() == Some(ni as u64)) {
+                    if let Some(kfs) = m.get("crop_keyframes").filter(|c| c.as_array().map(|a| !a.is_empty()).unwrap_or(false)) {
+                        ev_seg["crop_keyframes"] = kfs.clone();
+                        ev_seg["crop_source"] = json!("ai");
+                    }
+                }
+                segments.push(ev_seg);
                 let cap_start = caption_words.len();
                 caption_words.extend(shift_words(&source_words_vec, *st, *en, cursor));
                 if let Some(corr) = corrections_map.get(&ni) {

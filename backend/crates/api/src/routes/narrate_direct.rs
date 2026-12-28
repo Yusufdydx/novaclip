@@ -65,6 +65,7 @@ async fn create_job(
         Some("left") => "left",
         Some("right") => "right",
         Some("auto") => "auto",
+        Some("ai") => "ai",
         _ => "center",
     };
     let source_quality = match req.source_quality.as_deref() {

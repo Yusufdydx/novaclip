@@ -46,6 +46,8 @@ pub fn resolve_crop_position(position: &str, idx: usize) -> String {
         "auto" => ["left", "center", "right"][idx % 3].to_string(),
         "left" => "left".to_string(),
         "right" => "right".to_string(),
+        // "ai": placement comes from AI keyframes (ai_crop); static fallback center.
+        "ai" => "center".to_string(),
         _ => "center".to_string(),
     }
 }

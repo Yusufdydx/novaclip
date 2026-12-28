@@ -329,7 +329,7 @@ async fn process_standard_task(
     use pipeline::{
         analyze::analyze_transcript,
         caption::{burn_captions, get_caption_style, get_clip_words},
-        clip::{build_crop_filter, extract_clip, resolve_crop_position},
+        clip::{build_crop_filter, extract_clip, render_keyframed_video, resolve_crop_position},
         crop::output_dimensions,
         reframe::{apply_vertical_reframe, ReframeOptions},
         originality::apply_originality_boost,
@@ -469,19 +469,110 @@ async fn process_standard_task(
         let start_secs = timestamp_to_seconds(&seg.start_time);
         let end_secs = timestamp_to_seconds(&seg.end_time);
 
-        let raw_clip_path = extract_clip(
-            &video_path,
-            output_dir,
-            i as i32,
-            &seg.start_time,
-            &seg.end_time,
-            &cfg.aspect_ratio,
-            &task_id.to_string(),
-            use_reframe,
-            &title_slug,
-            &clip_crop,
-        )
-        .await?;
+        // P8 AI crop: 3 source screenshots -> Gemini -> keyframes. Results are
+        // checkpointed per clip (ai_crop_checkpoints survives the resume wipe
+        // of generated_clips) so a paused task never re-bills placed clips.
+        let mut ai_kfs: Vec<(f64, f64)> = Vec::new();
+        let mut ai_kf_json: Option<String> = None;
+        if pipeline::ai_crop::ai_crop_applicable(cfg) && !use_reframe {
+            let saved: Option<String> = sqlx::query_scalar(
+                "SELECT keyframes_json FROM ai_crop_checkpoints WHERE task_id = ? AND clip_order = ? AND start_time = ? AND end_time = ?",
+            )
+            .bind(task_id_str)
+            .bind(i as i32)
+            .bind(&seg.start_time)
+            .bind(&seg.end_time)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+            match saved
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(j).ok())
+            {
+                Some(arr) if !arr.is_empty() => {
+                    ai_kfs = arr
+                        .iter()
+                        .filter_map(|k| Some((k["t"].as_f64()?, k["x_frac"].as_f64()?.clamp(0.0, 1.0))))
+                        .collect();
+                }
+                _ => {
+                    emit_progress(db, task_id_str, pct, &format!("AI placing crop for clip {} of {}…", i + 1, total_clips), "processing").await;
+                    match pipeline::ai_crop::ai_crop_keyframes(cfg, &video_path, start_secs, end_secs, output_dir).await {
+                        Ok(kfs) => {
+                            ai_kfs = kfs;
+                            let json_str = serde_json::to_string(
+                                &ai_kfs.iter().map(|(t, x)| serde_json::json!({"t": t, "x_frac": x})).collect::<Vec<_>>(),
+                            )
+                            .unwrap_or_default();
+                            let _ = sqlx::query(
+                                "INSERT OR REPLACE INTO ai_crop_checkpoints (task_id, clip_order, start_time, end_time, keyframes_json, updated_at) VALUES (?, ?, ?, ?, ?, datetime('now'))",
+                            )
+                            .bind(task_id_str)
+                            .bind(i as i32)
+                            .bind(&seg.start_time)
+                            .bind(&seg.end_time)
+                            .bind(&json_str)
+                            .execute(db)
+                            .await;
+                        }
+                        Err(e) => {
+                            // Pause: completed clips + their checkpoints stay saved;
+                            // resume re-sends only this clip's 3 screenshots.
+                            return Err(anyhow::anyhow!(
+                                "AI crop failed for clip {} of {}: {} — already-placed clips are saved; retry to resume",
+                                i + 1, total_clips, e
+                            ));
+                        }
+                    }
+                }
+            }
+            if !ai_kfs.is_empty() {
+                ai_kf_json = Some(
+                    serde_json::to_string(
+                        &ai_kfs.iter().map(|(t, x)| serde_json::json!({"t": t, "x_frac": x})).collect::<Vec<_>>(),
+                    )
+                    .unwrap_or_default(),
+                );
+            }
+        }
+
+        let raw_clip_path = if !ai_kfs.is_empty() {
+            // Keyframed silent video from source + source audio (edit::recrop pattern).
+            let prefix = format!("{}-clip{:02}-ai", title_slug, i + 1);
+            let joined = render_keyframed_video(&video_path, output_dir, &prefix, start_secs, end_secs, &cfg.aspect_ratio, &ai_kfs).await?;
+            let out_path = output_dir.join(format!("{}-clip{:02}.mp4", title_slug, i + 1));
+            let dur = (end_secs - start_secs).max(0.1);
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-y", "-i", joined.to_str().unwrap_or_default(),
+                    "-ss", &start_secs.to_string(), "-i", video_path.to_str().unwrap_or_default(),
+                    "-t", &dur.to_string(), "-map", "0:v", "-map", "1:a",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                    out_path.to_str().unwrap_or_default(),
+                ])
+                .status()
+                .await?;
+            let _ = tokio::fs::remove_file(&joined).await;
+            if !status.success() {
+                return Err(anyhow::anyhow!("AI keyframed render failed for clip {}", i + 1));
+            }
+            out_path
+        } else {
+            extract_clip(
+                &video_path,
+                output_dir,
+                i as i32,
+                &seg.start_time,
+                &seg.end_time,
+                &cfg.aspect_ratio,
+                &task_id.to_string(),
+                use_reframe,
+                &title_slug,
+                &clip_crop,
+            )
+            .await?
+        };
 
         let reframed_path = if use_reframe {
             let reframe_output = output_dir.join(format!("reframe_{}_{}.mp4", i + 1, &task_id_str[..8]));
@@ -654,8 +745,8 @@ async fn process_standard_task(
             r#"INSERT INTO generated_clips
                 (id, task_id, clip_order, filename, file_path, start_time, end_time, duration,
                  transcript_text, relevance_score, virality_score, hook_score, engagement_score,
-                 value_score, shareability_score, hook_type, hook_title, reasoning, clean_path, words_json)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
+                 value_score, shareability_score, hook_type, hook_title, reasoning, clean_path, words_json, crop_keyframes_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#,
         )
         .bind(&clip_id)
         .bind(task_id_str)
@@ -677,6 +768,7 @@ async fn process_standard_task(
         .bind(&seg.reasoning)
         .bind(clean_path.as_ref().and_then(|p| p.to_str()))
         .bind(&words_json)
+        .bind(&ai_kf_json)
         .execute(db)
         .await?;
     }

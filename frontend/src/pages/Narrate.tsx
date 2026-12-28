@@ -65,7 +65,7 @@ export default function Narrate() {
   const [dUrl, setDUrl] = useState("");
   const [dQuality, setDQuality] = useState("1080");
   const [dAspect, setDAspect] = useState("9:16");
-  const [dCrop, setDCrop] = useState("center");
+  const [dCrop, setDCrop] = useState("ai");
   const [dSubtitles, setDSubtitles] = useState(true);
   const [dVoRef, setDVoRef] = useState("");
   const [dVoName, setDVoName] = useState("");
@@ -728,7 +728,7 @@ export default function Narrate() {
               </select>
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Crop</label>
               <select value={dCrop} onChange={(e) => setDCrop(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
-                <option value="auto">Auto (rotate L/C/R)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
+                <option value="ai">AI (auto-place subject)</option><option value="auto">Auto (rotate L/C/R)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
               </select>
               <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.78rem", color: "#aaa", fontWeight: 700, cursor: "pointer" }}>
                 <input type="checkbox" checked={dSubtitles} onChange={(e) => setDSubtitles(e.target.checked)} style={{ accentColor: "var(--accent)" }} /> Burn subtitles (yours + source, merged)
@@ -809,7 +809,7 @@ export default function Narrate() {
               <label style={labelStyle}><Check size={15} color="#22d3ee" /> Review the edit plan — estimated final duration: <b style={{ color: "#fff" }}>{fmtDur(dPlan.edl.estimated_duration || 0)}</b> ({Math.round(dPlan.edl.estimated_duration || 0)}s)</label>
               <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
                 {dPlan.edl.segments.filter((s: any) => s.type === "evidence").map((s: any) => {
-                  const ed = evEdits[s.instruction_index] || { ss: s.start_sentence ?? 0, es: s.end_sentence ?? 0, crop: s.crop || "center", acked: !!s.acked };
+                  const ed = evEdits[s.instruction_index] || { ss: s.start_sentence ?? 0, es: s.end_sentence ?? 0, crop: s.crop || "center", acked: !!s.acked, keyframes: Array.isArray(s.crop_keyframes) ? s.crop_keyframes : undefined };
                   const setEd = (patch: Partial<typeof ed>) => setEvEdits((p) => ({ ...p, [s.instruction_index]: { ...ed, ...patch } }));
                   const dur = Math.max(0, (s.source_end ?? 0) - (s.source_start ?? 0));
                   const lowConf = (s.confidence ?? 1) < 0.65;
@@ -822,7 +822,8 @@ export default function Narrate() {
                         <span style={{ color: lowConf ? "#ef4444" : "#4ade80", fontWeight: 700 }}>Confidence {Math.round((s.confidence ?? 0) * 100)}%</span>
                         {Array.isArray(s.flags) && s.flags.map((f: string) => <span key={f} style={{ background: "rgba(251,191,36,0.15)", color: "#fbbf24", borderRadius: "6px", padding: "0.1rem 0.4rem", fontWeight: 700 }}>{f}</span>)}
                         <label>Sentences <input type="number" value={ed.ss} onChange={(e) => setEd({ ss: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /> → <input type="number" value={ed.es} onChange={(e) => setEd({ es: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /></label>
-                        <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="auto">Auto (rotate)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
+                        <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value, keyframes: undefined })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="auto">Auto (rotate)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
+                        {s.crop_source === "ai" && <span style={{ background: "rgba(34,211,238,0.15)", color: "#22d3ee", fontSize: "0.68rem", fontWeight: 700 }}>AI placed ✓</span>}
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => setCropModalSeg(s.instruction_index)} title="Custom: drag the 9:16 frame over source screenshots (start/mid/end)" style={{ color: "#22d3ee", fontWeight: 700 }}>Custom{ed.keyframes?.length ? " ✓" : ""}</button>
                         {lowConf && (
                           <label style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", cursor: "pointer", fontWeight: 700, color: "#fbbf24" }}>
