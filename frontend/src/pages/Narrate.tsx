@@ -42,6 +42,7 @@ export default function Narrate() {
   const [voiceUploads, setVoiceUploads] = useState<Record<string, string>>({});
   const [defaultVoice, setDefaultVoice] = useState("aura-2-orion-en");
   const [maxSeconds, setMaxSeconds] = useState(12);
+  const [cropPosition, setCropPosition] = useState("auto"); // existing mode: was hardcoded center
   const [aiBusy, setAiBusy] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [title, setTitle] = useState("");
@@ -72,6 +73,8 @@ export default function Narrate() {
   const [dBranding, setDBranding] = useState(false); // CTA card: included, OFF by default (D12)
   const [dJobId, setDJobId] = useState("");
   const [dBusy, setDBusy] = useState("");
+  const [dPlanning, setDPlanning] = useState(false);
+  const [dRunSeq, setDRunSeq] = useState(0);
   const [dPlan, setDPlan] = useState<any>(null);
   const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean }>>({});
 
@@ -174,7 +177,9 @@ export default function Narrate() {
     return d;
   };
 
-  // Poll plan while planning runs in the worker (stops at terminal/review states)
+  // Poll plan while planning runs in the worker (stops at terminal/review states).
+  // dRunSeq is bumped on every create/retry so polling RESTARTS for the new run
+  // even when the job id is unchanged (the old bug: froze on the previous run).
   useEffect(() => {
     if (!dJobId || mode !== "direct") return;
     let stop = false;
@@ -182,13 +187,14 @@ export default function Narrate() {
       try {
         const d = await fetchDirectPlan(dJobId);
         const st = d.task_status || d.status;
-        if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) stop = true;
+        if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) { stop = true; setDPlanning(false); }
+        else setDPlanning(true);
       } catch { /* keep polling; surfaced on next actions */ }
     };
     tick();
     const iv = setInterval(() => { if (!stop) tick(); else clearInterval(iv); }, 3000);
     return () => { stop = true; clearInterval(iv); };
-  }, [dJobId, mode]);
+  }, [dJobId, mode, dRunSeq]);
 
   // Initialize per-evidence edits whenever a fresh EDL version arrives
   useEffect(() => {
@@ -248,6 +254,8 @@ export default function Narrate() {
       if (!r.ok) throw new Error(d.error || "Failed to create Direct job");
       setDJobId(d.task_id);
       setDPlan(null);
+      setDPlanning(true);
+      setDRunSeq((s) => s + 1);
       toast.success("Direct job started — analyzing narration…");
     } catch (e: any) {
       toast.error(e.message || "Failed to start Direct job");
@@ -322,13 +330,18 @@ export default function Narrate() {
   const retryDirectPlan = async () => {
     if (!dJobId) return;
     setDBusy("Re-queuing analysis…");
+    setDPlanning(true);
+    setDPlan((p: any) => (p ? { ...p, defects: [], provider_error: null, task_status: "processing", progress_message: "Re-queuing analysis…" } : p));
     try {
       const r = await fetch(`${API_BASE}/narrate-direct/jobs/${dJobId}/plan`, { method: "POST" });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || "Retry failed");
-      toast.success("Analysis re-queued");
+      toast.success("Analysis re-queued — resuming from checkpoints");
+      setDRunSeq((s) => s + 1); // restart polling for this run
+      await fetchDirectPlan(dJobId).catch(() => {});
     } catch (e: any) {
       toast.error(e.message || "Retry failed");
+      setDPlanning(false);
     }
     setDBusy("");
   };
@@ -370,7 +383,7 @@ export default function Narrate() {
         url: "narrate://compilation",
         source_title: title.trim() || brief.trim().slice(0, 60) || "Narrated compilation",
         aspect_ratio: "9:16",
-        crop_position: "center",
+        crop_position: cropPosition,
         caption_pos_x: 0.5,
         caption_pos_y: 0.82,
         add_subtitles: true,
@@ -459,6 +472,10 @@ export default function Narrate() {
           <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Max seconds per line</label>
           <input type="number" min={4} max={60} value={maxSeconds} onChange={(e) => setMaxSeconds(Number(e.target.value) || 12)} style={{ width: "70px", background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }} />
           <button type="button" className="btn btn-secondary btn-sm" onClick={shortenWithAI} disabled={aiBusy}>AI shorten to fit</button>
+          <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Crop</label>
+          <select value={cropPosition} onChange={(e) => setCropPosition(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.78rem", fontWeight: 700 }}>
+            <option value="auto">Auto (rotate L/C/R)</option><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option>
+          </select>
           <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>TTS voice</label>
           <select value={defaultVoice} onChange={(e) => setDefaultVoice(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
             {VOICES.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
@@ -564,7 +581,7 @@ export default function Narrate() {
               </select>
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Crop</label>
               <select value={dCrop} onChange={(e) => setDCrop(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
-                <option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
+                <option value="auto">Auto (rotate L/C/R)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
               </select>
               <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.78rem", color: "#aaa", fontWeight: 700, cursor: "pointer" }}>
                 <input type="checkbox" checked={dSubtitles} onChange={(e) => setDSubtitles(e.target.checked)} style={{ accentColor: "var(--accent)" }} /> Burn subtitles (yours + source, merged)
@@ -586,7 +603,18 @@ export default function Narrate() {
             {dBranding && <p style={{ fontSize: "0.75rem", color: "#888", marginTop: "0.5rem" }}>Branding details are saved from “From existing clips” mode.</p>}
           </div>
 
-          {dPlan?.provider_error && (
+          {dPlanning && (
+            <div style={{ ...card, display: "flex", alignItems: "center", gap: "0.75rem" }}>
+              <div className="spinner" style={{ width: 22, height: 22, borderWidth: 3, flexShrink: 0 }} />
+              <div style={{ fontSize: "0.85rem", color: "#ccc" }}>
+                <b style={{ color: "#fff" }}>Analyzing…</b> {dPlan?.progress_message || "Working on your narration…"}
+                {typeof dPlan?.progress === "number" && dPlan.progress > 0 ? ` (${dPlan.progress}%)` : ""}
+                <div style={{ fontSize: "0.72rem", color: "#888", marginTop: "0.15rem" }}>Checkpoints are saved per stage — if the AI spikes, Retry resumes where it stopped instead of starting over.</div>
+              </div>
+            </div>
+          )}
+
+          {!dPlanning && dPlan?.provider_error && (
             <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
               <label style={{ ...labelStyle, color: "#ef4444" }}>AI / provider error — stage: {dPlan.provider_error.stage || "unknown"} (full text, uncut)</label>
               <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "0.75rem", color: "#fca5a5", maxHeight: "220px", overflow: "auto", margin: 0 }}>{String(dPlan.provider_error.error || "")}</pre>
@@ -597,7 +625,7 @@ export default function Narrate() {
             </div>
           )}
 
-          {Array.isArray(dPlan?.defects) && dPlan.defects.length > 0 && (
+          {!dPlanning && Array.isArray(dPlan?.defects) && dPlan.defects.length > 0 && (
             <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
               <label style={{ ...labelStyle, color: "#ef4444" }}>Fix your recording ({dPlan.defects.filter((d: any) => d.blocking).length} blocking)</label>
               {dPlan.defects.map((d: any, i: number) => (
@@ -628,7 +656,7 @@ export default function Narrate() {
                         <span style={{ color: lowConf ? "#ef4444" : "#4ade80", fontWeight: 700 }}>Confidence {Math.round((s.confidence ?? 0) * 100)}%</span>
                         {Array.isArray(s.flags) && s.flags.map((f: string) => <span key={f} style={{ background: "rgba(251,191,36,0.15)", color: "#fbbf24", borderRadius: "6px", padding: "0.1rem 0.4rem", fontWeight: 700 }}>{f}</span>)}
                         <label>Sentences <input type="number" value={ed.ss} onChange={(e) => setEd({ ss: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /> → <input type="number" value={ed.es} onChange={(e) => setEd({ es: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /></label>
-                        <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
+                        <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="auto">Auto (rotate)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
                         {lowConf && (
                           <label style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", cursor: "pointer", fontWeight: 700, color: "#fbbf24" }}>
                             <input type="checkbox" checked={ed.acked} onChange={(e) => setEd({ acked: e.target.checked })} style={{ accentColor: "var(--accent)" }} /> I reviewed this low-confidence match
@@ -645,7 +673,7 @@ export default function Narrate() {
             </div>
           )}
 
-          {!dPlan?.edl && dJobId && !dPlan?.provider_error && (
+          {!dPlan?.edl && dJobId && !dPlanning && !dPlan?.provider_error && (
             <div style={card}>
               <div style={{ fontSize: "0.85rem", color: "#ccc" }}>Analyzing… status: <b style={{ color: "#fff" }}>{dPlan?.task_status || dPlan?.status || "queued"}</b>{dPlan?.progress_message ? ` — ${dPlan.progress_message}` : ""}</div>
             </div>

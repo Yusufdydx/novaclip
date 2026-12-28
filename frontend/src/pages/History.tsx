@@ -42,7 +42,7 @@ export default function History() {
   const [firstClipMap, setFirstClipMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<"all" | "studio" | "novaedit" | "repurpose" | "clipper">("all");
+  const [filter, setFilter] = useState<"all" | "studio" | "novaedit" | "repurpose" | "narrate" | "clipper">("all");
   const [selectedTask, setSelectedTask] = useState<{ id: string; title: string; sourceType: string; clips: Clip[] } | null>(null);
 
   useEffect(() => {
@@ -93,13 +93,16 @@ export default function History() {
     if (filter === "studio" && t.source_type !== "studio") return false;
     if (filter === "novaedit" && t.source_type !== "agentic") return false;
     if (filter === "repurpose" && t.source_type !== "repurpose") return false;
-    if (filter === "clipper" && (t.source_type === "studio" || t.source_type === "agentic" || t.source_type === "repurpose")) return false;
+    if (filter === "narrate" && !(t.source_type === "narrate" || t.source_type === "narrate-direct" || t.source_url?.startsWith("narrate://"))) return false;
+    if (filter === "clipper" && (t.source_type === "studio" || t.source_type === "agentic" || t.source_type === "repurpose" || t.source_type === "narrate" || t.source_type === "narrate-direct")) return false;
     return (
       (t.source_title || t.source_url).toLowerCase().includes(search.toLowerCase()) ||
       t.id.toLowerCase().includes(search.toLowerCase())
     );
   });
-  const selectedAccent = selectedTask?.sourceType === "studio"
+  const selectedAccent = (selectedTask?.sourceType === "narrate" || selectedTask?.sourceType === "narrate-direct")
+    ? "#34d399"
+    : selectedTask?.sourceType === "studio"
     ? "#8b5cf6"
     : selectedTask?.sourceType === "agentic"
       ? "#22d3ee"
@@ -144,13 +147,15 @@ export default function History() {
 
         {/* Filter Tabs */}
         <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1.5rem" }}>
-          {(["all", "clipper", "studio", "novaedit", "repurpose"] as const).map(f => {
+          {(["all", "clipper", "studio", "novaedit", "repurpose", "narrate"] as const).map(f => {
             const colors = f === "clipper"
               ? { background: "var(--accent)", color: "#000" }
               : f === "novaedit"
                 ? { background: "#22d3ee", color: "#001014" }
                 : f === "repurpose"
                   ? { background: "#f43f5e", color: "#fff" }
+                : f === "narrate"
+                  ? { background: "#34d399", color: "#052e22" }
                 : f === "studio"
                   ? { background: "#8b5cf6", color: "#fff" }
                   : { background: "#fff", color: "#000" };
@@ -169,7 +174,7 @@ export default function History() {
                 color: filter === f ? colors.color : "#aaa",
               }}
             >
-              {f === "all" ? "All" : f === "clipper" ? "Nova Clipper" : f === "novaedit" ? "Nova Edit" : f === "repurpose" ? "Nova Repurpose" : "Nova Studio"}
+              {f === "all" ? "All" : f === "clipper" ? "Nova Clipper" : f === "novaedit" ? "Nova Edit" : f === "repurpose" ? "Nova Repurpose" : f === "narrate" ? "Narrate" : "Nova Studio"}
             </button>
             );
           })}
@@ -198,6 +203,10 @@ export default function History() {
                 ? { accent: "#22d3ee", soft: "rgba(34,211,238,0.16)", glow: "rgba(34,211,238,0.35)", label: "Nova Edit" }
                 : task.source_type === "repurpose"
                   ? { accent: "#f43f5e", soft: "rgba(244,63,94,0.16)", glow: "rgba(244,63,94,0.35)", label: "Nova Repurpose" }
+                : task.source_type === "narrate-direct"
+                  ? { accent: "#34d399", soft: "rgba(52,211,153,0.16)", glow: "rgba(52,211,153,0.35)", label: "Narrate Direct" }
+                : (task.source_type === "narrate" || task.source_url?.startsWith("narrate://"))
+                  ? { accent: "#34d399", soft: "rgba(52,211,153,0.16)", glow: "rgba(52,211,153,0.35)", label: "Narrate" }
                 : { accent: "var(--accent)", soft: "rgba(255,224,0,0.14)", glow: "rgba(255,224,0,0.35)", label: "Clip" };
             return (
             <motion.div
@@ -278,7 +287,7 @@ export default function History() {
                      to={`/task/${task.id}`}
                      onClick={(e) => {
                        e.stopPropagation();
-                       sessionStorage.setItem("nova_last_task_type", task.source_type === "studio" ? "studio" : task.source_type === "agentic" ? "agentic" : task.source_type === "repurpose" ? "repurpose" : "clipper");
+                       sessionStorage.setItem("nova_last_task_type", task.source_type === "studio" ? "studio" : task.source_type === "agentic" ? "agentic" : task.source_type === "repurpose" ? "repurpose" : (task.source_type === "narrate" || task.source_type === "narrate-direct") ? "narrate" : "clipper");
                      }}
                     className="btn btn-secondary btn-sm"
                     style={{ fontSize: "0.75rem", display: "flex", alignItems: "center", gap: "0.3rem" }}

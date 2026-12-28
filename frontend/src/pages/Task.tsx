@@ -415,6 +415,8 @@ export default function TaskPage() {
           sessionStorage.setItem("nova_last_task_type", "agentic");
         } else if (t.source_type === "repurpose" || t.source_url?.startsWith("repurpose://")) {
           sessionStorage.setItem("nova_last_task_type", "repurpose");
+        } else if (t.source_type === "narrate-direct" || t.source_type === "narrate" || t.source_url?.startsWith("narrate://") || t.source_url?.startsWith("narrate-direct://")) {
+          sessionStorage.setItem("nova_last_task_type", "narrate");
         } else {
           sessionStorage.setItem("nova_last_task_type", "clipper");
         }
@@ -489,6 +491,8 @@ export default function TaskPage() {
 
   const isAgentic = task?.source_type === "agentic" || task?.source_url?.startsWith("novaedit://");
   const isRepurpose = task?.source_type === "repurpose" || task?.source_url?.startsWith("repurpose://");
+  const isNarrateDirect = task?.source_type === "narrate-direct";
+  const isNarrate = isNarrateDirect || task?.source_type === "narrate" || task?.source_url?.startsWith("narrate://");
 
   const handleApprovePlan = async () => {
     if (!id) return;
@@ -546,6 +550,8 @@ export default function TaskPage() {
                 <span style={{ marginLeft: "0.5rem", fontSize: "0.68rem", fontWeight: 900, padding: "0.15rem 0.55rem", borderRadius: "999px", background: "rgba(34,211,238,0.15)", color: "#22d3ee", border: "1px solid rgba(34,211,238,0.3)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
                   Agentic AI
                 </span>
+              ) : isNarrate ? (
+                <span style={{ marginLeft: "0.5rem", fontSize: "0.68rem", fontWeight: 900, padding: "0.15rem 0.55rem", borderRadius: "999px", background: "rgba(52,211,153,0.15)", color: "#34d399", border: "1px solid rgba(52,211,153,0.3)", textTransform: "uppercase", letterSpacing: "0.04em" }}>{isNarrateDirect ? "Narrate Direct" : "Narrate"}</span>
               ) : isRepurpose ? (
                 <span style={{ marginLeft: "0.5rem", fontSize: "0.68rem", fontWeight: 900, padding: "0.15rem 0.55rem", borderRadius: "999px", background: "rgba(244,63,94,0.15)", color: "#fb7185", border: "1px solid rgba(244,63,94,0.3)", textTransform: "uppercase", letterSpacing: "0.04em" }}>Repurpose</span>
               ) : (

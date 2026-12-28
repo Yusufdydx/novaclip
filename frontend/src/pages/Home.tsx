@@ -589,8 +589,9 @@ export default function Home() {
                       {/* Crop Position (static slice of the frame) */}
                       <div style={{ marginBottom: "0.85rem" }}>
                         <span style={{ display: "block", fontSize: "0.72rem", color: "#aaa", marginBottom: "0.45rem", fontWeight: 700, textAlign: "center" }}>Crop Position (which slice of the frame to keep)</span>
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "0.35rem" }}>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: "0.35rem" }}>
                           {([
+                            { id: "auto", label: "Auto (Rotate)" },
                             { id: "left", label: "Left" },
                             { id: "center", label: "Center" },
                             { id: "right", label: "Right" },
@@ -612,7 +613,7 @@ export default function Home() {
                           ))}
                         </div>
                         <span style={{ display: "block", fontSize: "0.7rem", color: "#888", marginTop: "0.35rem", textAlign: "center", lineHeight: 1.3 }}>
-                          Pick Left/Right when the speaker sits off-center. You can also adjust per clip later on the task page.
+                          Auto rotates Left → Center → Right per clip (no face-tracking). Pick Left/Right when the speaker sits off-center. You can also adjust per clip later on the task page.
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem" }}>
                           <span style={{ fontSize: "0.72rem", color: "#aaa", fontWeight: 700, flexShrink: 0 }}>Source quality</span>

@@ -38,6 +38,18 @@ fn crop_x(position: &str, crop_w: u32) -> String {
     }
 }
 
+/// Resolve a crop setting for segment `idx`. "auto" rotates L/C/R per segment
+/// (no ML/face-detection): segment 0=left, 1=center, 2=right, repeating.
+/// Any other value passes through (left/right/default center).
+pub fn resolve_crop_position(position: &str, idx: usize) -> String {
+    match position {
+        "auto" => ["left", "center", "right"][idx % 3].to_string(),
+        "left" => "left".to_string(),
+        "right" => "right".to_string(),
+        _ => "center".to_string(),
+    }
+}
+
 /// Build FFmpeg crop/scale filter string for a given aspect ratio + crop position.
 pub fn build_crop_filter(aspect_ratio: &str, position: &str) -> String {
     match aspect_ratio {

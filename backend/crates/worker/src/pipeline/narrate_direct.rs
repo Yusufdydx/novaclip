@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use novaclip_db::DbPool;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{build_crop_filter, slugify_title};
+use crate::pipeline::clip::{build_crop_filter, resolve_crop_position, slugify_title};
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{
     download_youtube, extract_audio, get_video_duration, resolve_upload_path,
@@ -711,19 +711,27 @@ struct PlanRow {
     vo_words_json: Option<String>,
     vo_sentences_json: Option<String>,
     aligned_texts_json: Option<String>,
+    segment_plan_json: Option<String>,
+    matches_json: Option<String>,
+    script_alignment_json: Option<String>,
+    source_sentences_json: Option<String>,
+}
+
+fn parse_stored<T: serde::de::DeserializeOwned>(s: &Option<String>) -> Option<T> {
+    s.as_deref().and_then(|t| serde_json::from_str::<T>(t).ok())
 }
 
 async fn load_plan_row(db: &DbPool, task_id: &str) -> Result<PlanRow> {
-    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
         sqlx::query_as(
-            "SELECT vo_path, script_text, status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json FROM narrate_direct_plans WHERE task_id = ?",
+            "SELECT vo_path, script_text, status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json FROM narrate_direct_plans WHERE task_id = ?",
         )
         .bind(task_id)
         .fetch_optional(db)
         .await?;
-    let (vo_path, script_text, side_status, source_path, _vo_path2, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json) =
+    let (vo_path, script_text, side_status, source_path, _vo_path2, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json) =
         row.context("narrate_direct_plans row missing")?;
-    Ok(PlanRow { vo_ref: vo_path.clone(), script_text, side_status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json })
+    Ok(PlanRow { vo_ref: vo_path.clone(), script_text, side_status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json })
 }
 
 /// VO caption words for one kept narration range, shifted to the final
@@ -787,6 +795,71 @@ pub async fn process_narrate_direct_task(
     }
 }
 
+async fn run_source_stage(
+    db: &DbPool,
+    cfg: &PipelineConfig,
+    task_id_str: &str,
+) -> Result<(PathBuf, f64, Vec<DeepgramWord>, Vec<SourceSentence>)> {
+    emit_progress(db, task_id_str, 5, "Downloading source video…", "processing").await;
+    let source_path = download_youtube(&cfg.url, &cfg.temp_dir, &cfg.source_quality).await?;
+    let source_dur = get_video_duration(&source_path).await.unwrap_or(0.0);
+    emit_progress(db, task_id_str, 15, "Transcribing source…", "processing").await;
+    let source_audio = extract_audio(&source_path, &cfg.temp_dir).await?;
+    let (source_tr, source_utts) = match transcribe_with_deepgram_ex(&source_audio, &cfg.deepgram_api_key, &[], true).await {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("{:?}", e);
+            store_provider_error(db, task_id_str, "transcribe_source", &msg).await;
+            bail!("{}", msg)
+        }
+    };
+    let sentences = build_sentence_index(&source_tr.words, &source_utts);
+    // checkpoint immediately so a later failure never re-transcribes the source
+    let _ = sqlx::query(
+        "UPDATE narrate_direct_plans SET source_path=?, source_words_json=?, source_sentences_json=?, updated_at=datetime('now') WHERE task_id=?",
+    )
+    .bind(source_path.to_str().unwrap_or_default())
+    .bind(serde_json::to_string(&source_tr.words).unwrap_or_default())
+    .bind(serde_json::to_string(&sentences).unwrap_or_default())
+    .bind(task_id_str)
+    .execute(db)
+    .await;
+    Ok((source_path, source_dur, source_tr.words, sentences))
+}
+
+async fn run_vo_stage(
+    db: &DbPool,
+    cfg: &PipelineConfig,
+    task_id_str: &str,
+    vo_path: &Path,
+    script: &str,
+) -> Result<(Vec<DeepgramWord>, Vec<SourceSentence>, Vec<String>, Value)> {
+    emit_progress(db, task_id_str, 30, "Transcribing your narration…", "processing").await;
+    let keyterms = extract_keyterms(script);
+    let (vo_tr, vo_utts) = match transcribe_with_deepgram_ex(vo_path, &cfg.deepgram_api_key, &keyterms, true).await {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("{:?}", e);
+            store_provider_error(db, task_id_str, "transcribe_vo", &msg).await;
+            bail!("{}", msg)
+        }
+    };
+    let sentences = build_sentence_index(&vo_tr.words, &vo_utts);
+    let (aligned, notes) = align_script(&sentences, script);
+    // checkpoint immediately so a later failure never re-transcribes the VO
+    let _ = sqlx::query(
+        "UPDATE narrate_direct_plans SET vo_words_json=?, vo_sentences_json=?, aligned_texts_json=?, script_alignment_json=?, updated_at=datetime('now') WHERE task_id=?",
+    )
+    .bind(serde_json::to_string(&vo_tr.words).unwrap_or_default())
+    .bind(serde_json::to_string(&sentences).unwrap_or_default())
+    .bind(serde_json::to_string(&aligned).unwrap_or_default())
+    .bind(serde_json::to_string(&notes).unwrap_or_default())
+    .bind(task_id_str)
+    .execute(db)
+    .await;
+    Ok((vo_tr.words, sentences, aligned, notes))
+}
+
 async fn plan_direct(
     db: &DbPool,
     cfg: &PipelineConfig,
@@ -806,49 +879,56 @@ async fn plan_direct(
     };
     check_disk(&temp_dir, est, "source download")?;
 
-    // --- source: download + transcribe + sentence index ---
-    emit_progress(db, task_id_str, 5, "Downloading source video…", "processing").await;
-    let source_path = download_youtube(&cfg.url, &cfg.temp_dir, &cfg.source_quality).await?;
-    let source_dur = get_video_duration(&source_path).await.unwrap_or(0.0);
+    // --- source: download + transcribe + sentence index (checkpointed) ---
+    // Inputs for a job are immutable (URL/quality/VO/script fixed at create),
+    // so stored checkpoints for this task are always safe to reuse on retry.
+    let ckpt_src_words: Option<Vec<DeepgramWord>> = parse_stored(&row.source_words_json);
+    let ckpt_src_sents: Option<Vec<SourceSentence>> = parse_stored(&row.source_sentences_json);
+    let (source_path, source_dur, source_words_vec, source_sentences) =
+        if let (Some(p), Some(words), Some(sents)) = (&row.source_path, &ckpt_src_words, &ckpt_src_sents) {
+            let path = PathBuf::from(p);
+            if path.exists() && !words.is_empty() && !sents.is_empty() {
+                info!("narrate-direct {} reusing source checkpoint ({} words)", task_id_str, words.len());
+                let dur = get_video_duration(&path).await.unwrap_or(0.0);
+                (path, dur, words.clone(), sents.clone())
+            } else {
+                run_source_stage(db, cfg, task_id_str).await?
+            }
+        } else {
+            run_source_stage(db, cfg, task_id_str).await?
+        };
     if source_dur <= 0.0 {
         bail!("Could not measure source duration");
     }
-    emit_progress(db, task_id_str, 15, "Transcribing source…", "processing").await;
-    let source_audio = extract_audio(&source_path, &cfg.temp_dir).await?;
-    let (source_tr, source_utts) = match transcribe_with_deepgram_ex(&source_audio, &cfg.deepgram_api_key, &[], true).await {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = format!("{:?}", e);
-            store_provider_error(db, task_id_str, "transcribe_source", &msg).await;
-            bail!("{}", msg)
-        }
-    };
-    let source_sentences = build_sentence_index(&source_tr.words, &source_utts);
     if source_sentences.is_empty() {
         bail!("Source transcription produced no sentences");
     }
 
-    // --- VO: transcribe + markers + script alignment ---
-    emit_progress(db, task_id_str, 30, "Transcribing your narration…", "processing").await;
+    // --- VO: transcribe + markers + script alignment (checkpointed) ---
     if check_cancelled(db, task_id_str).await { return Ok(()); }
     let vo_path = resolve_upload_path(&vo_ref, &cfg.temp_dir);
     if !vo_path.exists() {
         bail!("Uploaded narration audio not found: {}", vo_path.display());
     }
-    let keyterms = extract_keyterms(&script);
-    let (vo_tr, vo_utts) = match transcribe_with_deepgram_ex(&vo_path, &cfg.deepgram_api_key, &keyterms, true).await {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = format!("{:?}", e);
-            store_provider_error(db, task_id_str, "transcribe_vo", &msg).await;
-            bail!("{}", msg)
-        }
-    };
-    let vo_dur = get_video_duration(&vo_path).await.unwrap_or(vo_tr.duration);
-    let vo_sentences = build_sentence_index(&vo_tr.words, &vo_utts);
-    let (aligned_texts, alignment_notes) = align_script(&vo_sentences, &script);
-    let markers = detect_markers(&vo_tr.words);
-    let mut defects: Vec<Defect> = marker_pair_defects(&vo_tr.words, &markers);
+    let vo_dur = get_video_duration(&vo_path).await.unwrap_or(0.0);
+    let ckpt_vo_words: Option<Vec<DeepgramWord>> = parse_stored(&row.vo_words_json);
+    let ckpt_vo_sents: Option<Vec<SourceSentence>> = parse_stored(&row.vo_sentences_json);
+    let ckpt_aligned: Option<Vec<String>> = parse_stored(&row.aligned_texts_json);
+    let (vo_words_vec, vo_sentences, aligned_texts, alignment_notes) =
+        if let (Some(words), Some(sents), Some(aligned)) = (&ckpt_vo_words, &ckpt_vo_sents, &ckpt_aligned) {
+            if !words.is_empty() && !sents.is_empty() {
+                info!("narrate-direct {} reusing VO checkpoint ({} words)", task_id_str, words.len());
+                let notes: Value = parse_stored(&row.script_alignment_json).unwrap_or_else(|| json!([]));
+                (words.clone(), sents.clone(), aligned.clone(), notes)
+            } else {
+                run_vo_stage(db, cfg, task_id_str, &vo_path, &script).await?
+            }
+        } else {
+            run_vo_stage(db, cfg, task_id_str, &vo_path, &script).await?
+        };
+    let vo_dur = if vo_dur > 0.0 { vo_dur } else { vo_words_vec.last().map(|w| w.end).unwrap_or(0.0) };
+    let markers = detect_markers(&vo_words_vec);
+    let mut defects: Vec<Defect> = marker_pair_defects(&vo_words_vec, &markers);
     if !script.trim().is_empty() {
         let script_marks = count_script_markers(&script);
         if script_marks != markers.len() {
@@ -879,7 +959,7 @@ async fn plan_direct(
         }
         let ws = open.word_end_idx + 1;
         let we = close.word_start_idx;
-        let text = aligned_text_for_words(&vo_tr.words, &vo_sentences, &aligned_texts, ws, we);
+        let text = aligned_text_for_words(&vo_words_vec, &vo_sentences, &aligned_texts, ws, we);
         intervals.push(Interval { instr_text: text, instr_w_start: ws, instr_w_end: we, evidence: None });
         prev_end = close.end;
     }
@@ -903,7 +983,11 @@ async fn plan_direct(
         }
         let system = "You verify narration structure. The user speaks 'clip clip clip' to open and close instruction intervals. Return ONLY JSON: {\"complete\": bool, \"defects\": [{\"code\": string, \"after_sentence_index\": int, \"message\": string}], \"instruction_ranges\": [{\"instruction_index\": int, \"sentence_start\": int, \"sentence_end\": int}]}. complete=false if any interval is unclosed, empty, or nested. Never invent sentence indices.";
         let user = format!("MARKERS:\n{}\nSENTENCES:\n{}", marker_notes, vo_listing);
-        let v = gemini_or_store(db, task_id_str, cfg, "call_a_vo_plan", system, user, 4096).await?;
+        let ckpt_plan: Option<Value> = parse_stored(&row.segment_plan_json).filter(|v| !v.is_null() && v.get("complete").is_some());
+        let v = match ckpt_plan {
+            Some(v) => { info!("narrate-direct {} reusing Call A checkpoint", task_id_str); v }
+            None => gemini_or_store(db, task_id_str, cfg, "call_a_vo_plan", system, user, 4096).await?,
+        };
         segment_plan_json = v.clone();
         if v["complete"].as_bool() == Some(false) {
             if let Some(arr) = v["defects"].as_array() {
@@ -976,15 +1060,40 @@ async fn plan_direct(
         }
     }
 
+    // checkpoint Call A result so a later failure never re-bills it
+    if !segment_plan_json.is_null() {
+        let _ = sqlx::query("UPDATE narrate_direct_plans SET segment_plan_json=?, updated_at=datetime('now') WHERE task_id=?")
+            .bind(serde_json::to_string(&segment_plan_json).unwrap_or_default())
+            .bind(task_id_str)
+            .execute(db)
+            .await;
+    }
+
     // --- Call B per instruction ---
     let blocking_now = defects.iter().any(|d| d.blocking);
     let mut match_notes: Vec<Value> = Vec::new();
     let mut evidence_ranges: Vec<(f64, f64)> = Vec::new();
     if !blocking_now {
+        let ckpt_matches: Vec<Value> = parse_stored(&row.matches_json).unwrap_or_default();
         let total_intervals = intervals.len();
         for (ii, iv) in intervals.iter_mut().enumerate() {
             if check_cancelled(db, task_id_str).await { return Ok(()); }
             emit_progress(db, task_id_str, 50 + ((ii * 30 / total_intervals.max(1)) as i32), &format!("Finding source moment {} of {}…", ii + 1, total_intervals), "processing").await;
+            // Resume: reuse a checkpointed match for this bracket (no AI call).
+            if let Some(m) = ckpt_matches.iter().find(|m| m["instruction_index"].as_u64() == Some(ii as u64) && m["source_start"].is_number()) {
+                let ss = m["start_sentence"].as_u64().unwrap_or(0) as usize;
+                let es = m["end_sentence"].as_u64().unwrap_or(0) as usize;
+                let st = m["source_start"].as_f64().unwrap_or(0.0);
+                let en = m["source_end"].as_f64().unwrap_or(0.0);
+                let conf = m["confidence"].as_f64().unwrap_or(0.0);
+                let matched = m["matched_text"].as_str().unwrap_or("").to_string();
+                let hard = m["flags"].as_array().map(|a| a.iter().any(|f| f.as_str() == Some("HARD_CUT_AT_20S"))).unwrap_or(false);
+                info!("narrate-direct {} reusing bracket {} checkpoint", task_id_str, ii);
+                evidence_ranges.push((st, en));
+                iv.evidence = Some((ss, es, st, en, hard, conf, matched));
+                match_notes.push(m.clone());
+                continue;
+            }
             let windows = source_windows(&source_sentences);
             let mut best: Option<(usize, usize, f64, String)> = None; // start_sent, end_sent, conf, matched_text
             for (w_lo, w_hi) in &windows {
@@ -1008,7 +1117,7 @@ async fn plan_direct(
             }
             match best {
                 Some((ss, es, conf, matched)) => {
-                    let (mut st, mut en, hard) = resolve_boundaries(&source_tr.words, &source_sentences, ss, es);
+                    let (mut st, mut en, hard) = resolve_boundaries(&source_words_vec, &source_sentences, ss, es);
                     let mut flags: Vec<String> = Vec::new();
                     if hard { flags.push("HARD_CUT_AT_20S".to_string()); }
                     if conf < CONFIDENCE_MIN { flags.push("LOW_CONFIDENCE_MATCH".to_string()); }
@@ -1022,15 +1131,23 @@ async fn plan_direct(
                     defects.push(Defect {
                         code: "MATCH_NOT_FOUND".to_string(),
                         blocking: true,
-                        after_word_idx: Some(iv.instr_w_end.min(vo_tr.words.len().saturating_sub(1))),
+                        after_word_idx: Some(iv.instr_w_end.min(vo_words_vec.len().saturating_sub(1))),
                         message: format!("No confident source moment matched instruction {}: \"{}\"", ii + 1, truncate(&iv.instr_text, 120)),
                         say_exactly: None,
                     });
                     match_notes.push(json!({"instruction_index": ii, "found": false}));
                 }
             }
+            // checkpoint this bracket immediately (resume skips AI for it)
+            let _ = sqlx::query("UPDATE narrate_direct_plans SET matches_json=?, updated_at=datetime('now') WHERE task_id=?")
+                .bind(serde_json::to_string(&match_notes).unwrap_or_default())
+                .bind(task_id_str)
+                .execute(db)
+                .await;
         }
     }
+
+    // (matches are checkpointed per-bracket inside the loop below via matches_json)
 
     // --- EDL assembly ---
     emit_progress(db, task_id_str, 85, "Assembling edit plan…", "processing").await;
@@ -1051,7 +1168,7 @@ async fn plan_direct(
         // VO caption words with script-aligned text where word counts match
         // 1:1 (timestamps always from audio — plan D7); evidence words below
         // come from the separate source transcript (merged track, plan §10).
-        caption_words.extend(narration_caption_words(&vo_tr.words, &vo_sentences, &aligned_texts, *vs, *ve, cursor));
+        caption_words.extend(narration_caption_words(&vo_words_vec, &vo_sentences, &aligned_texts, *vs, *ve, cursor));
         cursor += dur;
         if let Some(iv) = intervals.get(ni) {
             if let Some((ss, es, st, en, _hard, conf, matched)) = &iv.evidence {
@@ -1064,11 +1181,11 @@ async fn plan_direct(
                     "start_sentence": ss, "end_sentence": es,
                     "source_start": st, "source_end": en,
                     "final_start": cursor,
-                    "crop": cfg.crop_position, "confidence": conf,
+                    "crop": resolve_crop_position(&cfg.crop_position, ni), "confidence": conf,
                     "matched_text": matched,
                     "flags": flags, "acked": false
                 }));
-                caption_words.extend(shift_words(&source_tr.words, *st, *en, cursor));
+                caption_words.extend(shift_words(&source_words_vec, *st, *en, cursor));
                 cursor += en - st;
             }
         }
@@ -1103,8 +1220,8 @@ async fn plan_direct(
     )
     .bind(source_path.to_str().unwrap_or_default())
     .bind(vo_path.to_str().unwrap_or_default())
-    .bind(serde_json::to_string(&source_tr.words).unwrap_or_default())
-    .bind(serde_json::to_string(&vo_tr.words).unwrap_or_default())
+    .bind(serde_json::to_string(&source_words_vec).unwrap_or_default())
+    .bind(serde_json::to_string(&vo_words_vec).unwrap_or_default())
     .bind(serde_json::to_string(&vo_sentences).unwrap_or_default())
     .bind(serde_json::to_string(&aligned_texts).unwrap_or_default())
     .bind(serde_json::to_string(&source_sentences).unwrap_or_default())
@@ -1289,7 +1406,7 @@ async fn render_direct(
                 let ve = seg["vo_end"].as_f64().unwrap_or(vs);
                 let dur = (ve - vs).max(0.1);
                 let slices = seg["slices"].as_array().cloned().unwrap_or_default();
-                let vf = crop_vf(&cfg.aspect_ratio, &cfg.crop_position, out_w, out_h);
+                let vf = crop_vf(&cfg.aspect_ratio, &resolve_crop_position(&cfg.crop_position, i), out_w, out_h);
                 let mut parts: Vec<PathBuf> = Vec::new();
                 for (j, sl) in slices.iter().enumerate() {
                     let ss = sl["source_start"].as_f64().unwrap_or(0.0);
@@ -1340,8 +1457,9 @@ async fn render_direct(
                 let ss = seg["source_start"].as_f64().unwrap_or(0.0);
                 let se = seg["source_end"].as_f64().unwrap_or(ss);
                 let dur = (se - ss).max(0.1);
-                let crop = seg["crop"].as_str().unwrap_or(&cfg.crop_position);
-                let vf = crop_vf(&cfg.aspect_ratio, crop, out_w, out_h);
+                let crop_raw = seg["crop"].as_str().unwrap_or(&cfg.crop_position);
+                let crop = resolve_crop_position(crop_raw, seg["instruction_index"].as_u64().unwrap_or(i as u64) as usize);
+                let vf = crop_vf(&cfg.aspect_ratio, &crop, out_w, out_h);
                 let afade = format!("afade=t=in:st=0:d=0.08,afade=t=out:st={}:d=0.08", (dur - 0.08).max(0.0));
                 run_ffmpeg(&[
                     "-y".into(), "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
@@ -1358,7 +1476,7 @@ async fn render_direct(
     // opt-in outro CTA card (default off, D12) — silent 4s card appended last
     if edl["branding"]["enabled"].as_bool() == Some(true) {
         let card_path = output_dir.join(format!("{}-outro-card.mp4", slug));
-        build_cta_card_direct(&source_path, &edl["branding"], 4.0, &card_path, &cfg.aspect_ratio, &cfg.crop_position).await?;
+        build_cta_card_direct(&source_path, &edl["branding"], 4.0, &card_path, &cfg.aspect_ratio, &resolve_crop_position(&cfg.crop_position, segments.len())).await?;
         seg_files.push(card_path);
         total_est += 4.0;
     }

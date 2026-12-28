@@ -364,6 +364,7 @@ async fn create_task(
     let crop_position = match req.crop_position.as_deref() {
         Some("left") => "left",
         Some("right") => "right",
+        Some("auto") => "auto",
         _ => "center",
     }
     .to_string();

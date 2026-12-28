@@ -8,7 +8,7 @@ use uuid::Uuid;
 use novaclip_db::DbPool;
 use crate::{check_cancelled, emit_progress};
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{build_crop_filter, slugify_title};
+use crate::pipeline::clip::{build_crop_filter, resolve_crop_position, slugify_title};
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{get_video_duration, resolve_upload_path};
 use crate::pipeline::transcribe::transcribe_audio;
@@ -378,13 +378,14 @@ pub async fn process_narrate_task(db: &DbPool, cfg: &PipelineConfig, output_dir:
         let vclip = resolve_clip(db, &visual_clip_id).await?;
         let vclip_dur = if vclip.duration > 0.5 { vclip.duration } else { get_video_duration(&vclip.visual_path).await.unwrap_or(10.0) };
 
+        let seg_crop = resolve_crop_position(&cfg.crop_position, idx);
         let seg_stem = format!("{}-seg{:02}", slug, idx + 1);
         let visual_path = output_dir.join(format!("{}_visual.mp4", seg_stem));
         let is_outro_card = entry.slot.as_deref() == Some("outro") && payload.branding.enabled;
         if is_outro_card {
-            build_cta_card(&vclip.visual_path, &payload.branding, audio_dur, &visual_path, &cfg.aspect_ratio, &cfg.crop_position).await?;
+            build_cta_card(&vclip.visual_path, &payload.branding, audio_dur, &visual_path, &cfg.aspect_ratio, &seg_crop).await?;
         } else {
-            build_narration_visual(&vclip.visual_path, vclip_dur, audio_dur, &visual_path, &cfg.aspect_ratio, &cfg.crop_position).await?;
+            build_narration_visual(&vclip.visual_path, vclip_dur, audio_dur, &visual_path, &cfg.aspect_ratio, &seg_crop).await?;
         }
 
         // Mux narration audio onto the (silent) visual.
@@ -457,7 +458,8 @@ pub async fn process_narrate_task(db: &DbPool, cfg: &PipelineConfig, output_dir:
         if let Some(last_clip_id) = clip_entry_ids.last() {
             if let Ok(last_clip) = resolve_clip(db, last_clip_id).await {
                 let card_path = output_dir.join(format!("{}-outro-card.mp4", slug));
-                build_cta_card(&last_clip.visual_path, &payload.branding, 4.0, &output_dir.join(format!("{}-outro-card_src.mp4", slug)), &cfg.aspect_ratio, &cfg.crop_position).await.ok();
+                let card_crop = resolve_crop_position(&cfg.crop_position, payload.entries.len());
+                build_cta_card(&last_clip.visual_path, &payload.branding, 4.0, &output_dir.join(format!("{}-outro-card_src.mp4", slug)), &cfg.aspect_ratio, &card_crop).await.ok();
                 let src_card = output_dir.join(format!("{}-outro-card_src.mp4", slug));
                 if src_card.exists() {
                     tokio::fs::rename(&src_card, &card_path).await.ok();

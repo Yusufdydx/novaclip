@@ -329,7 +329,7 @@ async fn process_standard_task(
     use pipeline::{
         analyze::analyze_transcript,
         caption::{burn_captions, get_caption_style, get_clip_words},
-        clip::{build_crop_filter, extract_clip},
+        clip::{build_crop_filter, extract_clip, resolve_crop_position},
         crop::output_dimensions,
         reframe::{apply_vertical_reframe, ReframeOptions},
         originality::apply_originality_boost,
@@ -465,6 +465,7 @@ async fn process_standard_task(
         let msg = format!("Rendering clip {} of {}...", i + 1, total_clips);
         emit_progress(db, task_id_str, pct, &msg, "processing").await;
 
+        let clip_crop = resolve_crop_position(&cfg.crop_position, i);
         let start_secs = timestamp_to_seconds(&seg.start_time);
         let end_secs = timestamp_to_seconds(&seg.end_time);
 
@@ -478,7 +479,7 @@ async fn process_standard_task(
             &task_id.to_string(),
             use_reframe,
             &title_slug,
-            &cfg.crop_position,
+            &clip_crop,
         )
         .await?;
 
@@ -521,7 +522,7 @@ async fn process_standard_task(
                 Err(e) => {
                     warn!("Vertical reframe failed: {} — falling back to center crop", e);
                     let fallback = output_dir.join(format!("fallback_{}_{}.mp4", i + 1, &task_id_str[..8]));
-                    let crop_filter = build_crop_filter(&cfg.aspect_ratio, &cfg.crop_position);
+                    let crop_filter = build_crop_filter(&cfg.aspect_ratio, &clip_crop);
                     if crop_filter.is_empty() {
                         raw_clip_path
                     } else {
