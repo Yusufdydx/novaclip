@@ -124,3 +124,16 @@ Each phase = one commit on `diet` → one Actions build → pull → post-deploy
 | Gemini segment <8s rejected | Already patched (Ph. dedup 8s); prompt asks 15–60s |
 | YouTube bot-check returns | Cookies in data volume + deno in image; checker endpoint tests before real jobs |
 | Free-tier quota (Gemini P15 / Deepgram credit) | One bounded job per verification; monitor usage, rotate to P16–P18 if a project gets restricted |
+
+---
+
+## Phase 8 — Caption wrap + aspect-aware drag positioning (added after user QA)
+
+**Root cause of overflow:** every caption Dialogue uses an absolute `\pos(width/2, y)` tag, which defeats libass smart wrapping — lines of up to `max_words_per_line` (3–6) at large fonts bleed off both edges on 1080-wide output.
+
+**Fixes (implement locally with the batch, one GitHub build at the end):**
+1. **Wrap:** break caption lines by estimated character width — `max_chars ≈ width / (font_size × 0.62)` (with safe margins), balanced sub-lines; keep karaoke word timing per sub-line. No `\pos` for normal lines (use bottom-center alignment + margins) *or* keep `\pos` only with pre-wrapped `\N` sub-lines whose width is provably in-frame.
+2. **Position slider:** job-level "caption height" (bottom → top fraction) in Clipper settings, wired to `position_y_frac` (backend CaptionOptions already supports Y; add `position_x_frac`).
+3. **Drag illustrator (fullscreen):** stage sized to the *selected output aspect* (9:16 tall phone frame, 16:9 wide, 1:1 square, 4:3) — the stage literally reshapes when the user changes aspect. A sample caption chip is draggable within the frame bounds; **✕ cancel discards**, Save stores `x_frac`/`y_frac` (resolution-independent fractions). Backend burns captions at `pos(x_frac*W, y_frac*H)`.
+
+**Acceptance metrics:** no caption line exceeds frame width at any supported font size (frame-grab spot checks at 3 timestamps/clip); drag UI stage aspect matches selected output (screenshot/DOM ratio check); saved position reproduces within ±2% on re-render; cancel leaves previous position unchanged.

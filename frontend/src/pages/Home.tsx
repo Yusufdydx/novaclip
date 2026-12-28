@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { motion } from "framer-motion";
 import { GEMINI_MODELS, OPENROUTER_MODELS, type LlmProvider } from "@/lib/llmModels";
+import CaptionPositionDrag from "@/components/CaptionPositionDrag";
 
 const ASPECT_RATIOS = [
   { id: "9:16", label: "9:16", sublabel: "Vertical 9:16", Icon: Smartphone },
@@ -49,6 +50,8 @@ export default function Home() {
   const [uploadPct, setUploadPct] = useState(0);
   const [aspectRatio, setAspectRatio] = useState("9:16");
   const [cropPosition, setCropPosition] = useState("center");
+  const [captionPos, setCaptionPos] = useState({ x: 0.5, y: 0.82 });
+  const [showCaptionDrag, setShowCaptionDrag] = useState(false);
   const [numClips, setNumClips] = useState(5);
   const [clipInputStr, setClipInputStr] = useState("5");
   const [captionTemplate, setCaptionTemplate] = useState("default");
@@ -139,6 +142,8 @@ export default function Home() {
         source_title: sourceTitle,
         aspect_ratio: aspectRatio,
         crop_position: cropPosition,
+        caption_pos_x: captionPos.x,
+        caption_pos_y: captionPos.y,
         num_clips: numClips,
         font_family: fontFamily,
         font_size: fontSize,
@@ -607,6 +612,31 @@ export default function Home() {
                         <span style={{ display: "block", fontSize: "0.7rem", color: "#888", marginTop: "0.35rem", textAlign: "center", lineHeight: 1.3 }}>
                           Pick Left/Right when the speaker sits off-center. You can also adjust per clip later on the task page.
                         </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem" }}>
+                          <span style={{ fontSize: "0.72rem", color: "#aaa", fontWeight: 700, flexShrink: 0 }}>Caption height</span>
+                          <input
+                            type="range" min={0.1} max={0.95} step={0.01}
+                            value={captionPos.y}
+                            onChange={(e) => setCaptionPos((p) => ({ ...p, y: Number(e.target.value) }))}
+                            style={{ flex: 1, accentColor: "var(--accent)" }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowCaptionDrag(true)}
+                            style={{ padding: "0.4rem 0.6rem", borderRadius: "8px", cursor: "pointer", border: "1px solid rgba(255,255,255,0.15)", background: "#0d0d11", color: "#aaa", fontSize: "0.72rem", fontWeight: 700, flexShrink: 0 }}
+                          >
+                            Drag position…
+                          </button>
+                        </div>
+                        {showCaptionDrag && (
+                          <CaptionPositionDrag
+                            aspectRatio={aspectRatio === "original" ? "9:16" : aspectRatio}
+                            x={captionPos.x}
+                            y={captionPos.y}
+                            onSave={(x, y) => { setCaptionPos({ x, y }); setShowCaptionDrag(false); }}
+                            onClose={() => setShowCaptionDrag(false)}
+                          />
+                        )}
                       </div>
 
                       {/* AI Vertical Reframe Button with Checkmark & Subtitle explanation */}

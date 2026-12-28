@@ -26,6 +26,7 @@ pub struct CaptionOptions {
     pub highlight_color: Option<String>,
     /// Vertical position as a fraction of the frame height.
     pub position_y_frac: Option<f64>,
+    pub position_x_frac: Option<f64>,
     pub uppercase: Option<bool>,
     pub word_pop: Option<bool>,
     /// Replacement caption text, spread evenly over the clip.
@@ -227,6 +228,8 @@ pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: 
             style.highlight_color = format!("&H00{}{}{}&", &h[4..6], &h[0..2], &h[2..4]);
         }
         style.word_pop = task.caption_animation == "word_pop";
+        if task.caption_pos_y >= 0.0 { style.position_y_frac = task.caption_pos_y; }
+        style.position_x_frac = task.caption_pos_x.clamp(0.05, 0.95);
         let words: Vec<DeepgramWord> = clip
             .words_json
             .as_deref()
@@ -307,6 +310,9 @@ pub async fn recaption(
     style.word_pop = opts.word_pop.unwrap_or(task.caption_animation == "word_pop");
     if let Some(y) = opts.position_y_frac {
         style.position_y_frac = y;
+    }
+    if let Some(x) = opts.position_x_frac {
+        style.position_x_frac = x.clamp(0.05, 0.95);
     }
     if let Some(u) = opts.uppercase {
         style.uppercase = u;

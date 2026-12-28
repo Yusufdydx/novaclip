@@ -14,6 +14,7 @@ pub mod scraper;
 pub mod wavespeed;
 pub mod uploadpost;
 pub mod nova_edit;
+pub mod narrate;
 pub mod repurpose;
 pub mod paths;
 pub mod edit;
@@ -57,6 +58,8 @@ pub struct PipelineConfig {
     pub source_title: String,
     pub aspect_ratio: String,
     pub crop_position: String,
+    pub caption_pos_x: f64,
+    pub caption_pos_y: f64,
     pub num_clips: i32,
     pub font_family: String,
     pub font_size: i32,

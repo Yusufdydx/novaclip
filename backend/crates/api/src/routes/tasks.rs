@@ -276,6 +276,8 @@ struct CreateTaskRequest {
     source: Option<Value>,
     aspect_ratio: Option<String>,
     crop_position: Option<String>,
+    caption_pos_x: Option<f64>,
+    caption_pos_y: Option<f64>,
     num_clips: Option<i32>,
     font_family: Option<String>,
     font_size: Option<i32>,
@@ -344,6 +346,8 @@ async fn create_task(
         "agentic"
     } else if url.starts_with("repurpose://") {
         "repurpose"
+    } else if url.starts_with("narrate://") {
+        "narrate"
     } else if url.contains("youtube.com") || url.contains("youtu.be") {
         "youtube"
     } else if url.starts_with("upload://") {
@@ -413,8 +417,8 @@ async fn create_task(
             reframe_frame_skip, reframe_layout, speaker_active_switch, split_divider,
             originality_boost, translate_language, giphy_api_key,
             studio_payload, highlight_color, caption_animation, auto_emojis,
-             watermark_position, watermark_opacity, novaedit_payload, llm_provider, repurpose_payload, crop_position)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
+             watermark_position, watermark_opacity, novaedit_payload, llm_provider, repurpose_payload, crop_position, caption_pos_x, caption_pos_y)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
     )
     .bind(task_id.to_string())
     .bind(&url)
@@ -456,6 +460,8 @@ async fn create_task(
     .bind(req.llm_provider.as_deref().unwrap_or("gemini-3.1-flash-lite"))
     .bind(repurpose_payload_json)
     .bind(&crop_position)
+    .bind(req.caption_pos_x.unwrap_or(0.5).clamp(0.05, 0.95))
+    .bind(req.caption_pos_y.map(|v| v.clamp(0.05, 0.95)).unwrap_or(-1.0))
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -528,6 +534,8 @@ async fn get_task(
         "source_type": task.source_type,
         "aspect_ratio": task.aspect_ratio,
         "crop_position": task.crop_position,
+        "caption_pos_x": task.caption_pos_x,
+        "caption_pos_y": task.caption_pos_y,
         "num_clips": task.num_clips,
         "font_family": task.font_family,
         "font_size": task.font_size,

@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(routes::youtube_router())
         .merge(routes::youtube_cookies_router())
         .merge(routes::library_router())
+        .merge(routes::narrate_router())
         // Thumbnail tools take base64 images, which exceed the 2 MB default.
         .merge(routes::mcp_router().layer(DefaultBodyLimit::max(30 * 1024 * 1024)))
         .layer(cors)

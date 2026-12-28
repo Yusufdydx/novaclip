@@ -124,6 +124,8 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         source_title: task.source_title.clone().unwrap_or_default(),
         aspect_ratio: task.aspect_ratio.clone(),
         crop_position: task.crop_position.clone(),
+        caption_pos_x: task.caption_pos_x,
+        caption_pos_y: task.caption_pos_y,
         num_clips: task.num_clips,
         font_family: task.font_family.clone(),
         font_size: task.font_size,
@@ -192,6 +194,10 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
 
     let output_dir = PathBuf::from(&cfg.output_dir).join(task_id.to_string());
     tokio::fs::create_dir_all(&output_dir).await?;
+
+    if cfg.source_type == "narrate" {
+        return pipeline::narrate::process_narrate_task(&db, &cfg, &output_dir, &task_id_str).await;
+    }
 
     if cfg.source_type == "agentic" {
         // NovaEdit fully manages its own status transitions (awaiting_approval / completed)
@@ -439,6 +445,8 @@ async fn process_standard_task(
         }
     }
     caption_style.word_pop = cfg.caption_animation == "word_pop";
+    if cfg.caption_pos_y >= 0.0 { caption_style.position_y_frac = cfg.caption_pos_y; }
+    caption_style.position_x_frac = cfg.caption_pos_x.clamp(0.05, 0.95);
     let total_clips = deduped.len();
 
     let use_reframe = cfg.auto_vertical_reframe && cfg.aspect_ratio == "9:16";
@@ -756,6 +764,8 @@ async fn process_studio_task(
         }
     }
     caption_style.word_pop = cfg.caption_animation == "word_pop";
+    if cfg.caption_pos_y >= 0.0 { caption_style.position_y_frac = cfg.caption_pos_y; }
+    caption_style.position_x_frac = cfg.caption_pos_x.clamp(0.05, 0.95);
 
     // Step 1: Decompose script into sentence + keyword items
     emit_progress(db, task_id_str, 10, "Decomposing script with AI...", "processing").await;

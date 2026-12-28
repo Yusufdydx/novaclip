@@ -17,6 +17,7 @@ pub struct CaptionStyle {
     pub glow: bool,
     pub max_words_per_line: usize,
     pub position_y_frac: f64,
+    pub position_x_frac: f64,
 }
 
 /// Convert hex #RRGGBB to ASS &H00BBGGRR& format
@@ -45,6 +46,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 3,
             position_y_frac: 0.74,
+            position_x_frac: 0.5,
         },
         "vibrant" | "mrbeast" => CaptionStyle {
             font_family: "THEBOLDFONT".to_string(),
@@ -60,6 +62,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 3,
             position_y_frac: 0.70,
+            position_x_frac: 0.5,
         },
         "tiktok" => CaptionStyle {
             font_family: "TikTokSans-Regular".to_string(),
@@ -75,6 +78,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 4,
             position_y_frac: 0.78,
+            position_x_frac: 0.5,
         },
         "neon" => CaptionStyle {
             font_family: "THEBOLDFONT".to_string(),
@@ -90,6 +94,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: true,
             max_words_per_line: 4,
             position_y_frac: 0.76,
+            position_x_frac: 0.5,
         },
         "podcast" => CaptionStyle {
             font_family: "TikTokSans-Regular".to_string(),
@@ -105,6 +110,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 5,
             position_y_frac: 0.80,
+            position_x_frac: 0.5,
         },
         "minimal" => CaptionStyle {
             font_family: "TikTokSans-Regular".to_string(),
@@ -120,6 +126,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 6,
             position_y_frac: 0.82,
+            position_x_frac: 0.5,
         },
         "cinematic" => CaptionStyle {
             font_family: "THEBOLDFONT".to_string(),
@@ -135,6 +142,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 4,
             position_y_frac: 0.75,
+            position_x_frac: 0.5,
         },
         "cyber" => CaptionStyle {
             font_family: "THEBOLDFONT".to_string(),
@@ -150,6 +158,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: true,
             max_words_per_line: 3,
             position_y_frac: 0.76,
+            position_x_frac: 0.5,
         },
         "clean" => CaptionStyle {
             font_family: "TikTokSans-Regular".to_string(),
@@ -165,6 +174,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 4,
             position_y_frac: 0.78,
+            position_x_frac: 0.5,
         },
         _ => CaptionStyle { // default
             font_family: font_family.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).collect(),
@@ -180,6 +190,7 @@ pub fn get_caption_style(template: &str, font_family: &str, font_size: i32, font
             glow: false,
             max_words_per_line: 4,
             position_y_frac: 0.80,
+            position_x_frac: 0.5,
         }
     }
 }
@@ -302,6 +313,33 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     Ok(output_path)
 }
 
+fn split_visual_lines<'a>(
+    words: &[&'a DeepgramWord],
+    style: &CaptionStyle,
+    width: u32,
+) -> Vec<Vec<&'a DeepgramWord>> {
+    // Estimate how many characters fit across the frame at this font size.
+    let max_chars = (((width as f64 * 0.86) / ((style.font_size as f64).max(10.0) * 0.62)).max(6.0)) as usize;
+    let max_words = style.max_words_per_line.max(1);
+    let mut lines: Vec<Vec<&DeepgramWord>> = Vec::new();
+    let mut cur: Vec<&DeepgramWord> = Vec::new();
+    let mut cur_chars = 0usize;
+    for w in words {
+        let raw = w.punctuated_word.as_deref().unwrap_or(&w.word);
+        let wl = raw.chars().count() + 1;
+        if !cur.is_empty() && (cur.len() >= max_words || cur_chars + wl > max_chars) {
+            lines.push(std::mem::take(&mut cur));
+            cur_chars = 0;
+        }
+        cur.push(w);
+        cur_chars += wl;
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 fn flush_caption_line(
     ass: &mut String,
     words: &[&DeepgramWord],
@@ -311,62 +349,57 @@ fn flush_caption_line(
     width: u32,
 ) {
     if words.is_empty() { return; }
+    let x_pos = (width as f64 * style.position_x_frac.clamp(0.05, 0.95)) as u32;
 
-    if style.word_pop {
-        // Generate a dialogue line per word so the currently spoken word turns into highlight_color
-        for (i, target_word) in words.iter().enumerate() {
-            let ws = (target_word.start - clip_start).max(0.0);
-            let we = (target_word.end - clip_start).max(ws + 0.1);
-
-            let mut line_formatted = String::new();
-            for (j, w) in words.iter().enumerate() {
-                let raw_t = w.punctuated_word.as_deref().unwrap_or(&w.word);
-                let text = if style.uppercase { raw_t.to_uppercase() } else { raw_t.to_string() };
-
-                if i == j {
-                    // Spoken word -> highlight color + slight scale up
-                    line_formatted.push_str(&format!(
-                        "{{\\c{}\\fscx110\\fscy110}}{}{{\\r}} ",
-                        style.highlight_color,
-                        escape_ass(&text)
-                    ));
-                } else {
-                    // Regular word -> primary color
-                    line_formatted.push_str(&format!(
-                        "{{\\c{}}}{} ",
-                        style.primary_color,
-                        escape_ass(&text)
-                    ));
+    for sub in split_visual_lines(words, style, width) {
+        if style.word_pop {
+            for (i, target_word) in sub.iter().enumerate() {
+                let ws = (target_word.start - clip_start).max(0.0);
+                let we = (target_word.end - clip_start).max(ws + 0.1);
+                let mut line_formatted = String::new();
+                for (j, w) in sub.iter().enumerate() {
+                    let raw_t = w.punctuated_word.as_deref().unwrap_or(&w.word);
+                    let text = if style.uppercase { raw_t.to_uppercase() } else { raw_t.to_string() };
+                    if i == j {
+                        line_formatted.push_str(&format!(
+                            "{{\\c{}\\fscx110\\fscy110}}{}{{\\r}} ",
+                            style.highlight_color,
+                            escape_ass(&text)
+                        ));
+                    } else {
+                        line_formatted.push_str(&format!(
+                            "{{\\c{}}}{} ",
+                            style.primary_color,
+                            escape_ass(&text)
+                        ));
+                    }
                 }
+                ass.push_str(&format!(
+                    "Dialogue: 0,{},{},Default,,0,0,0,,{{\\pos({},{})}}{}\n",
+                    ass_timestamp(ws),
+                    ass_timestamp(we),
+                    x_pos, y_pos,
+                    line_formatted.trim_end()
+                ));
             }
-
+        } else {
+            let line_start = sub.first().unwrap().start - clip_start;
+            let line_end = sub.last().unwrap().end - clip_start;
+            let full_line: String = sub.iter()
+                .map(|w| {
+                    let t = w.punctuated_word.as_deref().unwrap_or(&w.word);
+                    if style.uppercase { t.to_uppercase() } else { t.to_string() }
+                })
+                .collect::<Vec<_>>().join(" ");
             ass.push_str(&format!(
-                "Dialogue: 0,{},{},Default,,0,0,0,,{{\\pos({},{})}}{}\n",
-                ass_timestamp(ws),
-                ass_timestamp(we),
-                width / 2, y_pos,
-                line_formatted.trim_end()
+                "Dialogue: 0,{},{},Default,,0,0,0,,{{\\pos({},{})\\c{}}}{}\n",
+                ass_timestamp(line_start.max(0.0)),
+                ass_timestamp(line_end.max(line_start + 0.1)),
+                x_pos, y_pos,
+                style.primary_color,
+                escape_ass(&full_line)
             ));
         }
-    } else {
-        // Static full line display
-        let line_start = words.first().unwrap().start - clip_start;
-        let line_end = words.last().unwrap().end - clip_start;
-        let full_line: String = words.iter()
-            .map(|w| {
-                let t = w.punctuated_word.as_deref().unwrap_or(&w.word);
-                if style.uppercase { t.to_uppercase() } else { t.to_string() }
-            })
-            .collect::<Vec<_>>().join(" ");
-
-        ass.push_str(&format!(
-            "Dialogue: 0,{},{},Default,,0,0,0,,{{\\pos({},{})\\c{}}}{}\n",
-            ass_timestamp(line_start.max(0.0)),
-            ass_timestamp(line_end.max(line_start + 0.1)),
-            width / 2, y_pos,
-            style.primary_color,
-            escape_ass(&full_line)
-        ));
     }
 }
 

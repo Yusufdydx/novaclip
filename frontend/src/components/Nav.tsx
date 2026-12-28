@@ -1,10 +1,10 @@
 import { useState, useEffect } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { History, Settings, Github, Scissors, Film, Wand2, Megaphone, Youtube } from "lucide-react";
+import { History, Settings, Github, Scissors, Film, Wand2, Megaphone, Youtube, Mic } from "lucide-react";
 import { SettingsModal } from "./SettingsModal";
 import { GitHubStars } from "./GitHubStars";
 
-type Mode = "clipper" | "studio" | "novaedit" | "repurpose" | "youtube";
+type Mode = "clipper" | "studio" | "novaedit" | "repurpose" | "youtube" | "narrate";
 
 export default function Nav() {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -14,6 +14,7 @@ export default function Nav() {
     if (location.pathname === "/studio") return "studio";
     if (location.pathname === "/novaedit") return "novaedit";
     if (location.pathname === "/repurpose") return "repurpose";
+    if (location.pathname === "/narrate") return "narrate";
     if (location.pathname === "/youtube") return "youtube";
     return "clipper";
   });
@@ -32,6 +33,8 @@ export default function Nav() {
       setMode("novaedit");
       } else if (location.pathname === "/repurpose") {
       setMode("repurpose");
+      } else if (location.pathname === "/narrate") {
+      setMode("narrate");
       } else if (location.pathname === "/youtube") {
       setMode("youtube");
       } else if (location.pathname.startsWith("/task/")) {
@@ -120,6 +123,9 @@ export default function Nav() {
               </Link>
               <Link to="/youtube" style={tabStyle("youtube")}>
                 <Youtube size={14} /> YouTube Studio
+              </Link>
+              <Link to="/narrate" style={tabStyle("narrate")}>
+                <Mic size={14} /> Narrate
               </Link>
             </div>
           </div>

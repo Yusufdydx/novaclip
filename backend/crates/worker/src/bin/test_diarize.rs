@@ -20,6 +20,8 @@ async fn main() -> anyhow::Result<()> {
         source_title: "".into(),
         aspect_ratio: "".into(),
         crop_position: "center".into(),
+        caption_pos_x: 0.5,
+        caption_pos_y: -1.0,
         num_clips: 1,
         font_family: "".into(),
         font_size: 24,
