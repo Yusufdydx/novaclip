@@ -80,7 +80,7 @@ async fn source_frame(
     Path((task_id, clip_id)): Path<(Uuid, Uuid)>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
-    let t: f64 = params.get("t").and_then(|v| v.parse().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
+    let t: f64 = params.get("t").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
     let clip = sqlx::query_as::<_, novaclip_db::GeneratedClip>(
         "SELECT * FROM generated_clips WHERE id = ? AND task_id = ?"
     )

@@ -366,7 +366,7 @@ async fn evidence_frame(
         return Err((StatusCode::NOT_FOUND, Json(json!({"error": "Source video no longer available on server (deleted or expired) — Custom placement unavailable; L/C/R still work."}))));
     }
     let seg_idx: usize = params.get("seg").and_then(|v| v.parse().ok()).ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "seg query param required"}))))?;
-    let t: f64 = params.get("t").and_then(|v| v.parse().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
+    let t: f64 = params.get("t").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
     let edl: Value = edl_raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
     let seg = edl["segments"].as_array().and_then(|segs| segs.iter().find(|s| s["type"] == "evidence" && s["instruction_index"].as_u64() == Some(seg_idx as u64)))
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Evidence segment not found in plan"}))))?
