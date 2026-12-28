@@ -942,9 +942,10 @@ async fn plan_direct(
     let mut match_notes: Vec<Value> = Vec::new();
     let mut evidence_ranges: Vec<(f64, f64)> = Vec::new();
     if !blocking_now {
+        let total_intervals = intervals.len();
         for (ii, iv) in intervals.iter_mut().enumerate() {
             if check_cancelled(db, task_id_str).await { return Ok(()); }
-            emit_progress(db, task_id_str, 50 + ((ii * 30 / intervals.len().max(1)) as i32), &format!("Finding source moment {} of {}…", ii + 1, intervals.len()), "processing").await;
+            emit_progress(db, task_id_str, 50 + ((ii * 30 / total_intervals.max(1)) as i32), &format!("Finding source moment {} of {}…", ii + 1, total_intervals), "processing").await;
             let windows = source_windows(&source_sentences);
             let mut best: Option<(usize, usize, f64, String)> = None; // start_sent, end_sent, conf, matched_text
             for (w_lo, w_hi) in &windows {
