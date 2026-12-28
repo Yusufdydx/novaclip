@@ -1371,7 +1371,9 @@ fn valid_matched_text(sentences: &[SourceSentence], ss: usize, es: usize, matche
 /// alignment against a fuzzily-matching contiguous span; no-op if none.
 fn apply_quoted_correction(words: &mut [DeepgramWord], correction: &str) {
     let quoted: Vec<String> = correction.split(['"', '\u{201c}', '\u{201d}']).filter(|s| s.split_whitespace().count() >= 2).map(|s| s.to_string()).collect();
-    let Some(phrase) = quoted.first() else { return };
+    // Correction convention: "...wrote <garbled> ... actually says <correct>" —
+    // the LAST quoted span is the replacement wording.
+    let Some(phrase) = quoted.last() else { return };
     let phrase_tokens: Vec<String> = phrase.split_whitespace().map(|s| normalize_for_match(s)).filter(|s| !s.is_empty()).collect();
     if phrase_tokens.is_empty() || words.len() < phrase_tokens.len() { return; }
     let word_tokens: Vec<String> = words.iter().map(|w| normalize_for_match(&w.word)).collect();
@@ -1834,9 +1836,10 @@ mod tests {
         let mut words = vec![w("joining", 0.0, 0.5), w("grown", 0.5, 0.9), w("academy", 0.9, 1.4)];
         words[1].punctuated_word = Some("grown".to_string());
         apply_quoted_correction(&mut words, "transcript wrote \"grown academy\" but speaker said \"GR Academy\"");
-        // first quoted span of >=2 tokens aligned 1:1 -> GR Academy, timestamps untouched
-        assert_eq!(words[0].word, "GR");
-        assert_eq!(words[1].word, "Academy");
+        // last quoted span (the correction) aligned 1:1 -> GR Academy, timestamps untouched
+        assert_eq!(words[0].word, "joining");
+        assert_eq!(words[1].word, "GR");
+        assert_eq!(words[2].word, "Academy");
         assert!((words[0].start - 0.0).abs() < 1e-9 && (words[1].end - 0.9).abs() < 1e-9);
     }
 
