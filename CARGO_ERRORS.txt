@@ -1,21 +1,11 @@
-error[E0502]: cannot borrow `intervals` as immutable because it is also borrowed as mutable
-   --> crates/worker/src/pipeline/narrate_direct.rs:947:61
+error[E0282]: type annotations needed for `&_`
+   --> crates/worker/src/pipeline/narrate_direct.rs:986:85
     |
-945 | ...   for (ii, iv) in intervals.iter_mut().enumerate() {
-    |                       --------------------------------
-    |                       |
-    |                       mutable borrow occurs here
-    |                       mutable borrow later used here
-946 | ...       if check_cancelled(db, task_id_str).await { return Ok(()); }
---
-error[E0502]: cannot borrow `intervals` as immutable because it is also borrowed as mutable
-   --> crates/worker/src/pipeline/narrate_direct.rs:947:146
+986 |         let ckpt_plan: Option<Value> = parse_stored(&row.segment_plan_json).filter(|v| !v.is_null() && v.get("complete").is_some());
+    |                                                                                     ^   - type must be known at this point
     |
-945 | ...in intervals.iter_mut().enumerate() {
-    |       --------------------------------
-    |       |
-    |       mutable borrow occurs here
-    |       mutable borrow later used here
-946 | ...cancelled(db, task_id_str).await { return Ok(()); }
+help: consider giving this closure parameter an explicit type, where the type for type parameter `T` is specified
+    |
+986 |         let ckpt_plan: Option<Value> = parse_stored(&row.segment_plan_json).filter(|v: &T| !v.is_null() && v.get("complete").is_some());
 --
-error: could not compile `novaclip-worker` (lib) due to 2 previous errors; 3 warnings emitted
+error: could not compile `novaclip-worker` (lib) due to 1 previous error; 1 warning emitted
