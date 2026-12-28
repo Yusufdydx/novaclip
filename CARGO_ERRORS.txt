@@ -1,1 +1,12 @@
-no error lines captured
+error[E0609]: no field `file_name` on type `&GeneratedClip`
+   --> crates/worker/src/pipeline/edit.rs:208:21
+    |
+208 |     let stem = clip.file_name.trim_end_matches(".mp4");
+    |                     ^^^^^^^^^ unknown field
+    |
+help: a field with a similar name exists
+    |
+208 -     let stem = clip.file_name.trim_end_matches(".mp4");
+--
+error: could not compile `novaclip-worker` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
