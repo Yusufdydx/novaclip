@@ -524,7 +524,7 @@ async fn get_task(
 
     let stage_timings: Value = serde_json::from_str(&task.stage_timings).unwrap_or(json!({}));
 
-    Ok(Json(json!({
+    let mut task_json = json!({
         "id": task.id,
         "status": task.status,
         "progress": task.progress,
@@ -534,8 +534,6 @@ async fn get_task(
         "source_type": task.source_type,
         "aspect_ratio": task.aspect_ratio,
         "crop_position": task.crop_position,
-        "caption_pos_x": task.caption_pos_x,
-        "caption_pos_y": task.caption_pos_y,
         "num_clips": task.num_clips,
         "font_family": task.font_family,
         "font_size": task.font_size,
@@ -569,7 +567,10 @@ async fn get_task(
         "created_at": task.created_at,
         "completed_at": task.completed_at,
         "clips": clips,
-    })))
+    });
+    task_json["caption_pos_x"] = json!(task.caption_pos_x);
+    task_json["caption_pos_y"] = json!(task.caption_pos_y);
+    Ok(Json(task_json))
 }
 
 async fn repurpose_pdf(
