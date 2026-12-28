@@ -80,21 +80,28 @@ async fn run_ffmpeg(args: &[String]) -> Result<()> {
 struct ClipRef {
     clip_id: String,
     file_path: PathBuf,
+    /// Caption-free copy when available — used for narration visuals to avoid double captions.
+    visual_path: PathBuf,
     duration: f64,
     transcript: String,
 }
 
 async fn resolve_clip(db: &DbPool, clip_id: &str) -> Result<ClipRef> {
-    let row: Option<(String, Option<String>, f64)> = sqlx::query_as(
-        "SELECT file_path, transcript_text, duration FROM generated_clips WHERE id = ?",
+    let row: Option<(String, Option<String>, f64, Option<String>)> = sqlx::query_as(
+        "SELECT file_path, transcript_text, duration, clean_path FROM generated_clips WHERE id = ?",
     )
     .bind(clip_id)
     .fetch_optional(db)
     .await?;
-    let (file_path, transcript, duration) = row.context("Selected clip not found")?;
+    let (file_path, transcript, duration, clean_path) = row.context("Selected clip not found")?;
+    let visual_path = clean_path
+        .filter(|cp| Path::new(cp).exists())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&file_path));
     Ok(ClipRef {
         clip_id: clip_id.to_string(),
         file_path: PathBuf::from(file_path),
+        visual_path,
         duration,
         transcript: transcript.unwrap_or_default(),
     })
@@ -369,15 +376,15 @@ pub async fn process_narrate_task(db: &DbPool, cfg: &PipelineConfig, output_dir:
         };
         let visual_clip_id = visual_clip_id.context("Narration entry has no source clip for its visual")?;
         let vclip = resolve_clip(db, &visual_clip_id).await?;
-        let vclip_dur = if vclip.duration > 0.5 { vclip.duration } else { get_video_duration(&vclip.file_path).await.unwrap_or(10.0) };
+        let vclip_dur = if vclip.duration > 0.5 { vclip.duration } else { get_video_duration(&vclip.visual_path).await.unwrap_or(10.0) };
 
         let seg_stem = format!("{}-seg{:02}", slug, idx + 1);
         let visual_path = output_dir.join(format!("{}_visual.mp4", seg_stem));
         let is_outro_card = entry.slot.as_deref() == Some("outro") && payload.branding.enabled;
         if is_outro_card {
-            build_cta_card(&vclip.file_path, &payload.branding, audio_dur, &visual_path, &cfg.aspect_ratio, &cfg.crop_position).await?;
+            build_cta_card(&vclip.visual_path, &payload.branding, audio_dur, &visual_path, &cfg.aspect_ratio, &cfg.crop_position).await?;
         } else {
-            build_narration_visual(&vclip.file_path, vclip_dur, audio_dur, &visual_path, &cfg.aspect_ratio, &cfg.crop_position).await?;
+            build_narration_visual(&vclip.visual_path, vclip_dur, audio_dur, &visual_path, &cfg.aspect_ratio, &cfg.crop_position).await?;
         }
 
         // Mux narration audio onto the (silent) visual.
@@ -450,7 +457,7 @@ pub async fn process_narrate_task(db: &DbPool, cfg: &PipelineConfig, output_dir:
         if let Some(last_clip_id) = clip_entry_ids.last() {
             if let Ok(last_clip) = resolve_clip(db, last_clip_id).await {
                 let card_path = output_dir.join(format!("{}-outro-card.mp4", slug));
-                build_cta_card(&last_clip.file_path, &payload.branding, 4.0, &output_dir.join(format!("{}-outro-card_src.mp4", slug)), &cfg.aspect_ratio, &cfg.crop_position).await.ok();
+                build_cta_card(&last_clip.visual_path, &payload.branding, 4.0, &output_dir.join(format!("{}-outro-card_src.mp4", slug)), &cfg.aspect_ratio, &cfg.crop_position).await.ok();
                 let src_card = output_dir.join(format!("{}-outro-card_src.mp4", slug));
                 if src_card.exists() {
                     tokio::fs::rename(&src_card, &card_path).await.ok();
