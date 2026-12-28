@@ -51,6 +51,8 @@ pub struct MarkerHit {
 pub struct Defect {
     pub code: String,
     pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_index: Option<usize>,
     pub after_word_idx: Option<usize>,
     pub message: String,
     pub say_exactly: Option<String>,
@@ -111,6 +113,7 @@ pub fn marker_pair_defects(words: &[DeepgramWord], markers: &[MarkerHit]) -> Vec
         defects.push(Defect {
             code: "MARKER_NOT_FOUND".to_string(),
             blocking: true,
+instruction_index: None,
             after_word_idx: None,
             message: "No 'clip clip clip' marker detected. Re-record saying \"clip… clip… clip…\" (three separated words) where instructions start and end.".to_string(),
             say_exactly: Some("clip clip clip".to_string()),
@@ -123,6 +126,7 @@ pub fn marker_pair_defects(words: &[DeepgramWord], markers: &[MarkerHit]) -> Vec
         defects.push(Defect {
             code: "UNCLOSED_INTERVAL".to_string(),
             blocking: true,
+instruction_index: None,
             after_word_idx: Some(last.word_end_idx),
             message: "An opening 'clip clip clip' has no closing marker. Finish the instruction, then say 'clip clip clip' again and re-upload.".to_string(),
             say_exactly: Some("clip clip clip".to_string()),
@@ -935,6 +939,7 @@ async fn plan_direct(
             defects.push(Defect {
                 code: "SCRIPT_AUDIO_MARKER_MISMATCH".to_string(),
                 blocking: true,
+instruction_index: None,
                 after_word_idx: None,
                 message: format!(
                     "Script contains {} 'clip clip clip' markers but {} were detected in the audio. Re-record or fix the script so they match.",
@@ -997,6 +1002,7 @@ async fn plan_direct(
                     defects.push(Defect {
                         code: d["code"].as_str().unwrap_or("UNCLOSED_INTERVAL").to_string(),
                         blocking: true,
+instruction_index: None,
                         after_word_idx: after_word,
                         message: d["message"].as_str().unwrap_or("Incomplete 'clip clip clip' interval.").to_string(),
                         say_exactly: Some("clip clip clip".to_string()),
@@ -1007,6 +1013,7 @@ async fn plan_direct(
                 defects.push(Defect {
                     code: "UNCLOSED_INTERVAL".to_string(),
                     blocking: true,
+instruction_index: None,
                     after_word_idx: markers.last().map(|m| m.word_end_idx),
                     message: "AI reports an incomplete 'clip clip clip' interval.".to_string(),
                     say_exactly: Some("clip clip clip".to_string()),
@@ -1041,6 +1048,7 @@ async fn plan_direct(
                         defects.push(Defect {
                             code: "AI_RANGE_COUNT_MISMATCH".to_string(),
                             blocking: false,
+instruction_index: None,
                             after_word_idx: None,
                             message: format!("AI returned {} instruction ranges for {} intervals even after recount — engine intervals used instead (non-blocking).", got, intervals.len()),
                             say_exactly: None,
@@ -1050,6 +1058,7 @@ async fn plan_direct(
                         defects.push(Defect {
                             code: "AI_RANGE_COUNT_MISMATCH".to_string(),
                             blocking: false,
+instruction_index: None,
                             after_word_idx: None,
                             message: format!("AI recount unavailable ({}); engine intervals used instead (non-blocking).", e),
                             say_exactly: None,
@@ -1070,11 +1079,21 @@ async fn plan_direct(
     }
 
     // --- Call B per instruction ---
+    let corrections_map: std::collections::HashMap<usize, String> = parse_stored::<Vec<Value>>(&row.matches_json)
+        .unwrap_or_default().iter()
+        .filter_map(|m| {
+            let ii = m["instruction_index"].as_u64()? as usize;
+            let tx = m["user_correction"].as_str()?.to_string();
+            if tx.trim().is_empty() { None } else { Some((ii, tx)) }
+        }).collect();
     let blocking_now = defects.iter().any(|d| d.blocking);
     let mut match_notes: Vec<Value> = Vec::new();
     let mut evidence_ranges: Vec<(f64, f64)> = Vec::new();
     if !blocking_now {
         let ckpt_matches: Vec<Value> = parse_stored(&row.matches_json).unwrap_or_default();
+        for c in ckpt_matches.iter().filter(|m| m["user_correction"].is_string() && !m["source_start"].is_number()) {
+            match_notes.push(c.clone());
+        }
         let total_intervals = intervals.len();
         for (ii, iv) in intervals.iter_mut().enumerate() {
             if check_cancelled(db, task_id_str).await { return Ok(()); }
@@ -1094,48 +1113,60 @@ async fn plan_direct(
                 match_notes.push(m.clone());
                 continue;
             }
+            match_notes.retain(|m| !(m["instruction_index"].as_u64() == Some(ii as u64) && !m["source_start"].is_number()));
             let windows = source_windows(&source_sentences);
             let mut best: Option<(usize, usize, f64, String)> = None; // start_sent, end_sent, conf, matched_text
+            let mut candidate: Option<(usize, usize, f64, String)> = None; // best AI suggestion when found=false
             for (w_lo, w_hi) in &windows {
                 let listing: Vec<String> = source_sentences[*w_lo..=*w_hi].iter()
                     .map(|s| format!("[{}] {}…{}", s.index, fmt_mmss(s.start), s.text))
                     .collect();
-                let system = "You locate the exact moment in a video transcript that a narration instruction describes. Return ONLY JSON: {\"found\": bool, \"start_sentence\": int, \"end_sentence\": int, \"confidence\": 0..1, \"matched_text\": string, \"reasoning\": string}. Indices MUST be sentence numbers from the list. matched_text MUST copy the cited sentences verbatim. Prefer the span whose meaning matches the instruction; keep it short (whole sentences only).";
-                let user = format!("INSTRUCTION:\n{}\n\nSOURCE SENTENCES:\n{}", iv.instr_text, listing.join("\n"));
+                let system = "You locate the exact moment in a video transcript that a narration instruction describes. Return ONLY JSON: {\"found\": bool, \"start_sentence\": int, \"end_sentence\": int, \"confidence\": 0..1, \"matched_text\": string, \"reasoning\": string}. Indices MUST be sentence numbers from the list. matched_text MUST copy the cited sentences VERBATIM from the list (even if the transcript misspells/mishears words). The transcript may mishear proper names and words (e.g. it may write 'grown academy' where the speaker said 'GR Academy') — if the instruction quote differs from a span only by such mishearings, still return found=true with that span. If nothing matches, return found=false but still fill start_sentence/end_sentence/matched_text with your BEST candidate span (verbatim, confidence <= 0.5). Prefer the span whose meaning matches the instruction; keep it short (whole sentences only).";
+                let corr_note = corrections_map.get(&ii).map(|c| format!("\n\nUSER CORRECTION (authoritative — the user is correcting a transcript mishearing; trust this over the instruction wording):\n{}", c)).unwrap_or_default();
+                let user = format!("INSTRUCTION:\n{}\n{}\n\nSOURCE SENTENCES:\n{}", iv.instr_text, corr_note, listing.join("\n"));
                 let v = gemini_or_store(db, task_id_str, cfg, "call_b_match", system, user, 2048).await?;
-                if v["found"].as_bool() == Some(true) {
+                {
                     let ss = v["start_sentence"].as_u64().unwrap_or(0) as usize;
                     let es = v["end_sentence"].as_u64().unwrap_or(0) as usize;
                     let conf = v["confidence"].as_f64().unwrap_or(0.0);
                     let matched = v["matched_text"].as_str().unwrap_or("").to_string();
                     if ss >= *w_lo && es <= *w_hi && ss <= es && valid_matched_text(&source_sentences, ss, es, &matched) {
-                        if best.as_ref().map(|b| conf > b.2).unwrap_or(true) {
-                            best = Some((ss, es, conf, matched));
+                        if v["found"].as_bool() == Some(true) {
+                            if best.as_ref().map(|b| conf > b.2).unwrap_or(true) {
+                                best = Some((ss, es, conf, matched.clone()));
+                            }
+                        } else if candidate.as_ref().map(|b| conf > b.2).unwrap_or(true) {
+                            candidate = Some((ss, es, conf.min(0.5), matched.clone()));
                         }
                     }
                 }
             }
+            let mut best_was_suggested = false;
+            let best = match best { Some(b) => Some(b), None => { best_was_suggested = candidate.is_some(); candidate } };
             match best {
                 Some((ss, es, conf, matched)) => {
+                    let matched = if matched_is_exact(&source_sentences, ss, es, &matched) { matched } else { source_sentences[ss..=es].iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ") };
                     let (mut st, mut en, hard) = resolve_boundaries(&source_words_vec, &source_sentences, ss, es);
                     let mut flags: Vec<String> = Vec::new();
                     if hard { flags.push("HARD_CUT_AT_20S".to_string()); }
+                    if best_was_suggested { flags.push("AI_SUGGESTED_CANDIDATE".to_string()); }
                     if conf < CONFIDENCE_MIN { flags.push("LOW_CONFIDENCE_MATCH".to_string()); }
                     if evidence_ranges.iter().any(|&ev| st < ev.1 && ev.0 < en) { flags.push("OVERLAPPING_EVIDENCE".to_string()); }
                     if en - st < 1.5 { flags.push("LOW_CONFIDENCE_MATCH".to_string()); }
                     evidence_ranges.push((st, en));
                     iv.evidence = Some((ss, es, st, en, hard, conf, matched.clone()));
-                    match_notes.push(json!({"instruction_index": ii, "start_sentence": ss, "end_sentence": es, "source_start": st, "source_end": en, "confidence": conf, "matched_text": matched, "flags": flags}));
+                    match_notes.push(json!({"instruction_index": ii, "start_sentence": ss, "end_sentence": es, "source_start": st, "source_end": en, "confidence": conf, "matched_text": matched, "flags": flags, "suggested": best_was_suggested, "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
                 }
                 None => {
                     defects.push(Defect {
                         code: "MATCH_NOT_FOUND".to_string(),
                         blocking: true,
+instruction_index: Some(ii),
                         after_word_idx: Some(iv.instr_w_end.min(vo_words_vec.len().saturating_sub(1))),
                         message: format!("No confident source moment matched instruction {}: \"{}\"", ii + 1, truncate(&iv.instr_text, 120)),
                         say_exactly: None,
                     });
-                    match_notes.push(json!({"instruction_index": ii, "found": false}));
+                    match_notes.push(json!({"instruction_index": ii, "found": false, "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
                 }
             }
             // checkpoint this bracket immediately (resume skips AI for it)
@@ -1185,7 +1216,11 @@ async fn plan_direct(
                     "matched_text": matched,
                     "flags": flags, "acked": false
                 }));
+                let cap_start = caption_words.len();
                 caption_words.extend(shift_words(&source_words_vec, *st, *en, cursor));
+                if let Some(corr) = corrections_map.get(&ni) {
+                    apply_quoted_correction(&mut caption_words[cap_start..], corr);
+                }
                 cursor += en - st;
             }
         }
@@ -1250,12 +1285,83 @@ fn fmt_mmss(secs: f64) -> String {
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
-fn valid_matched_text(sentences: &[SourceSentence], ss: usize, es: usize, matched: &str) -> bool {
+fn matched_is_exact(sentences: &[SourceSentence], ss: usize, es: usize, matched: &str) -> bool {
     if matched.trim().is_empty() || ss > es || es >= sentences.len() {
         return false;
     }
     let concat: Vec<&str> = sentences[ss..=es].iter().map(|s| s.text.as_str()).collect();
     normalize_for_match(&concat.join(" ")).contains(&normalize_for_match(matched))
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() { return b.len(); }
+    if b.is_empty() { return a.len(); }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Token-level tolerance for STT mishearings of names/words
+/// (e.g. instruction "GR Academy" vs source transcript "grown academy").
+fn tokens_approx_equal(a: &str, b: &str) -> bool {
+    if a == b { return true; }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.len() >= 2 && long.starts_with(short) { return true; }
+    levenshtein(a, b) <= 2
+}
+
+fn fuzzy_token_window(source_tokens: &[String], matched_tokens: &[String]) -> bool {
+    if matched_tokens.is_empty() || matched_tokens.len() > source_tokens.len() { return false; }
+    let need = ((matched_tokens.len() as f64) * 0.8).ceil() as usize;
+    for win in source_tokens.windows(matched_tokens.len()) {
+        let hits = win.iter().zip(matched_tokens.iter()).filter(|(s, m)| tokens_approx_equal(s, m)).count();
+        if hits >= need { return true; }
+    }
+    false
+}
+
+fn valid_matched_text(sentences: &[SourceSentence], ss: usize, es: usize, matched: &str) -> bool {
+    if matched_is_exact(sentences, ss, es, matched) { return true; }
+    if matched.trim().is_empty() || ss > es || es >= sentences.len() { return false; }
+    let concat: Vec<&str> = sentences[ss..=es].iter().map(|s| s.text.as_str()).collect();
+    let src_tokens: Vec<String> = normalize_for_match(&concat.join(" ")).split_whitespace().map(|s| s.to_string()).collect();
+    let mat_tokens: Vec<String> = normalize_for_match(matched).split_whitespace().map(|s| s.to_string()).collect();
+    fuzzy_token_window(&src_tokens, &mat_tokens)
+}
+
+/// Apply a user correction's quoted phrase to caption words in-place
+/// (text only — timestamps/word positions never change). 1:1 token
+/// alignment against a fuzzily-matching contiguous span; no-op if none.
+fn apply_quoted_correction(words: &mut [DeepgramWord], correction: &str) {
+    let quoted: Vec<String> = correction.split(['"', '\u{201c}', '\u{201d}']).filter(|s| s.split_whitespace().count() >= 2).map(|s| s.to_string()).collect();
+    let Some(phrase) = quoted.first() else { return };
+    let phrase_tokens: Vec<String> = phrase.split_whitespace().map(|s| normalize_for_match(s)).filter(|s| !s.is_empty()).collect();
+    if phrase_tokens.is_empty() || words.len() < phrase_tokens.len() { return; }
+    let word_tokens: Vec<String> = words.iter().map(|w| normalize_for_match(&w.word)).collect();
+    for start in 0..=(words.len() - phrase_tokens.len()) {
+        let win = &word_tokens[start..start + phrase_tokens.len()];
+        let hits = win.iter().zip(phrase_tokens.iter()).filter(|(s, m)| tokens_approx_equal(s, m)).count();
+        if hits >= ((phrase_tokens.len() as f64) * 0.8).ceil() as usize {
+            for (k, w) in words[start..start + phrase_tokens.len()].iter_mut().enumerate() {
+                let clean: String = phrase.split_whitespace().nth(k).unwrap_or("").trim_matches(|c: char| !c.is_alphanumeric());
+                if !clean.is_empty() {
+                    w.word = clean.clone();
+                    if w.punctuated_word.is_some() { w.punctuated_word = Some(clean); }
+                }
+            }
+            return;
+        }
+    }
 }
 
 /// Sentence-index windows for Call B: one window normally; 600s windows
@@ -1637,6 +1743,33 @@ mod tests {
             punctuated_word: None,
             speaker: None,
         }
+    }
+
+    fn sent(index: usize, text: &str) -> SourceSentence {
+        SourceSentence { index, start: (index * 10) as f64, end: (index * 10 + 5) as f64, text: text.to_string(), word_start_idx: 0, word_end_idx: 0, segmentation: "punct".to_string() }
+    }
+
+    #[test]
+    fn fuzzy_match_tolerates_stt_name_mishearing() {
+        // Live case: instruction said "GR Academy", Deepgram wrote "grown academy"
+        let sents = vec![
+            sent(0, "Some intro words here."),
+            sent(1, "The truth of the matter is joining grown academy is not enough to prove you will become rich."),
+        ];
+        assert!(valid_matched_text(&sents, 1, 1, "The truth of the matter is joining GR Academy is not enough"));
+        assert!(!valid_matched_text(&sents, 1, 1, "completely unrelated phrase about cooking pasta"));
+        assert!(matched_is_exact(&sents, 1, 1, "joining grown academy is not enough"));
+    }
+
+    #[test]
+    fn quoted_correction_rewrites_caption_words_only() {
+        let mut words = vec![w("joining", 0.0, 0.5), w("grown", 0.5, 0.9), w("academy", 0.9, 1.4)];
+        words[1].punctuated_word = Some("grown".to_string());
+        apply_quoted_correction(&mut words, "transcript wrote \"grown academy\" but speaker said \"GR Academy\"");
+        // first quoted span of >=2 tokens aligned 1:1 -> GR Academy, timestamps untouched
+        assert_eq!(words[0].word, "GR");
+        assert_eq!(words[1].word, "Academy");
+        assert!((words[0].start - 0.0).abs() < 1e-9 && (words[1].end - 0.9).abs() < 1e-9);
     }
 
     #[test]

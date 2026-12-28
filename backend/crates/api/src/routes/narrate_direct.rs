@@ -16,6 +16,7 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/plan", get(get_plan).post(retry_plan))
         .route("/narrate-direct/jobs/{id}/edl", patch(patch_edl))
         .route("/narrate-direct/jobs/{id}/render", post(render_job))
+        .route("/narrate-direct/jobs/{id}/correction", post(submit_correction))
 }
 
 #[derive(Deserialize)]
@@ -298,6 +299,55 @@ async fn render_job(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     enqueue_render(&state, &id).await
+}
+
+#[derive(Deserialize)]
+struct CorrectionRequest {
+    instruction_index: usize,
+    text: String,
+}
+
+/// Save a per-bracket user correction (transcript-mishearing guidance) and
+/// re-queue planning. Checkpointed brackets with a match are kept; only
+/// unmatched brackets re-run Call B with the correction in the prompt.
+/// Timestamps are never touched — corrections are a text-layer fix (P2/D7).
+async fn submit_correction(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CorrectionRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let text = req.text.trim().to_string();
+    if text.is_empty() || text.chars().count() > 2000 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Correction text must be 1-2000 characters"}))));
+    }
+    let (_status, _sp, _vp, _ss, _sa, _seg, _defects, matches_raw, _edl, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let mut matches: Vec<Value> = matches_raw.as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+        .unwrap_or_default();
+    if matches.iter().any(|m| m["instruction_index"].as_u64() == Some(req.instruction_index as u64) && m["source_start"].is_number()) {
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "This moment already matched — no correction needed"}))));
+    }
+    matches.retain(|m| m["instruction_index"].as_u64() != Some(req.instruction_index as u64));
+    matches.push(json!({"instruction_index": req.instruction_index, "user_correction": text}));
+    sqlx::query(
+        "UPDATE narrate_direct_plans SET matches_json=?, status='planning', provider_error_json=NULL, updated_at=datetime('now') WHERE task_id=?",
+    )
+    .bind(serde_json::to_string(&matches).unwrap_or_default())
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    sqlx::query(
+        "UPDATE tasks SET status='queued', progress=0, progress_message='Re-planning with your correction…', cancel_requested=0, error_message=NULL, completed_at=NULL, updated_at=datetime('now') WHERE id=?",
+    )
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let uid: Uuid = id.parse().map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid task id"}))))?;
+    state.job_tx.send(uid).await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;
+    Ok(Json(json!({"task_id": id, "message": "Correction saved; planning re-queued"})))
 }
 
 async fn retry_plan(

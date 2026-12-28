@@ -77,6 +77,8 @@ export default function Narrate() {
   const [dRunSeq, setDRunSeq] = useState(0);
   const [dPlan, setDPlan] = useState<any>(null);
   const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean }>>({});
+  const [dCorrections, setDCorrections] = useState<Record<number, string>>({});
+  const [dCorrBusy, setDCorrBusy] = useState<Record<number, boolean>>({});
 
   const moveClip = (idx: number, dir: -1 | 1) => {
     setClips((prev) => {
@@ -344,6 +346,31 @@ export default function Narrate() {
       setDPlanning(false);
     }
     setDBusy("");
+  };
+
+  const submitCorrection = async (instructionIndex: number) => {
+    const text = (dCorrections[instructionIndex] || "").trim();
+    if (!dJobId || !text) { toast.error("Paste the correction first — e.g. the correct wording the speaker used"); return; }
+    setDCorrBusy((p) => ({ ...p, [instructionIndex]: true }));
+    setDPlanning(true);
+    setDPlan((p: any) => (p ? { ...p, defects: [], provider_error: null, task_status: "processing", progress_message: "Retrying with your correction…" } : p));
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${dJobId}/correction`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instruction_index: instructionIndex, text }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Correction failed (HTTP ${r.status})`);
+      toast.success("Correction saved — retrying that moment only (matched moments are kept)");
+      setDRunSeq((s) => s + 1);
+      await fetchDirectPlan(dJobId).catch(() => {});
+    } catch (e: any) {
+      toast.error(e.message || "Correction failed");
+      setDPlanning(false);
+      await fetchDirectPlan(dJobId).catch(() => {});
+    }
+    setDCorrBusy((p) => ({ ...p, [instructionIndex]: false }));
   };
 
   const totalEst = useMemo(() => {
@@ -632,6 +659,23 @@ export default function Narrate() {
                 <div key={i} style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "8px", padding: "0.5rem 0.7rem", marginBottom: "0.4rem", fontSize: "0.8rem", color: "#ddd" }}>
                   <b style={{ color: "#ef4444" }}>{d.code}</b> — {d.message}
                   {d.say_exactly && <div style={{ marginTop: "0.25rem", color: "#fbbf24" }}>Say exactly: “{d.say_exactly}” at that point, then re-upload / retry.</div>}
+                  {(d.code === "MATCH_NOT_FOUND") && (() => {
+                    const mIdx = typeof d.instruction_index === "number" ? d.instruction_index : Math.max(0, (parseInt(String(d.message || "").match(/instruction (\d+)/)?.[1] || "1", 10) - 1));
+                    const busy = !!dCorrBusy[mIdx];
+                    return (
+                      <div style={{ marginTop: "0.5rem", background: "#0c0c0f", border: "1px solid rgba(255,255,255,0.12)", borderRadius: "8px", padding: "0.6rem 0.7rem" }}>
+                        <label style={{ fontSize: "0.78rem", color: "#fff", fontWeight: 700 }}>AI couldn't find this moment — tell it the correct wording (transcript mishearings included)</label>
+                        <textarea className="input" rows={2} value={dCorrections[mIdx] || ""} onChange={(e) => setDCorrections((p) => ({ ...p, [mIdx]: e.target.value }))} placeholder={'e.g. Transcript wrote "grown academy" — speaker actually says "GR Academy". The moment is where he says joining it is not enough.'} style={{ width: "100%", fontSize: "0.8rem", marginTop: "0.4rem" }} />
+                        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginTop: "0.45rem", flexWrap: "wrap" }}>
+                          <button type="button" className="btn btn-sm btn-primary" disabled={busy || !(dCorrections[mIdx] || "").trim()} onClick={() => submitCorrection(mIdx)} style={{ background: "#22d3ee", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
+                            {busy && <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2, borderColor: "#000", borderTopColor: "transparent" }} />}
+                            {busy ? "Retrying this moment…" : "Retry this moment with my correction"}
+                          </button>
+                          <span style={{ fontSize: "0.72rem", color: "#888" }}>Only this moment re-runs — matched ones are kept. Timestamps never change.</span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               ))}
               <button type="button" className="btn btn-secondary btn-sm" onClick={retryDirectPlan} disabled={!!dBusy} style={{ marginTop: "0.25rem" }}>Retry analysis</button>
