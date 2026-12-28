@@ -205,7 +205,7 @@ pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: 
         .parent()
         .unwrap_or(Path::new("."))
         .to_path_buf();
-    let stem = clip.file_name.trim_end_matches(".mp4");
+    let stem = clip.filename.trim_end_matches(".mp4");
     let stem = stem.strip_suffix("-captioned").unwrap_or(stem);
     let slug = match stem.rsplit_once("-clip") {
         Some((head, tail)) if tail.chars().all(|c| c.is_ascii_digit()) && !head.is_empty() => head.to_string(),
