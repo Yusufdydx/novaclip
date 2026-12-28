@@ -268,7 +268,7 @@ export default function Narrate() {
   useEffect(() => {
     const segs = dPlan?.edl?.segments;
     if (!Array.isArray(segs)) return;
-    const init: Record<number, { ss: number; es: number; crop: string; acked: boolean }> = {};
+    const init: Record<number, { ss: number; es: number; crop: string; acked: boolean; keyframes?: { t: number; x_frac: number }[] }> = {};
     segs.filter((s: any) => s.type === "evidence").forEach((s: any) => {
       init[s.instruction_index] = {
         ss: s.start_sentence ?? 0,
