@@ -22,6 +22,7 @@ services:
       OUTPUT_DIR: /app/outputs
       TEMP_DIR: /app/temp
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,https://456.licofy.com}
+      PUBLIC_URL: ${PUBLIC_URL:-https://456.licofy.com}
       PORT: 8000
     volumes:
       - sqlite_data:/app/data

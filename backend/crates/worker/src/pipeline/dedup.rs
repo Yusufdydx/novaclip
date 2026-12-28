@@ -24,8 +24,8 @@ pub fn dedup_segments(mut segments: Vec<TranscriptSegment>, max_clips: usize) ->
         let start = timestamp_to_seconds(&seg.start_time);
         let end = timestamp_to_seconds(&seg.end_time);
 
-        // Validate: end must be after start, min 15 seconds
-        if end <= start || (end - start) < 15.0 {
+        // Validate: end must be after start, min 8 seconds (diet: allow short segments)
+        if end <= start || (end - start) < 8.0 {
             info!("Skipping invalid segment [{} - {}] (duration {:.1}s)", seg.start_time, seg.end_time, end - start);
             continue;
         }
