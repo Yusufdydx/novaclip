@@ -252,7 +252,7 @@ export default function Narrate() {
       try {
         const d = await fetchDirectPlan(dJobId);
         const st = d.task_status || d.status;
-        if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) { stop = true; setDPlanning(false); }
+        if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) { stop = true; setDPlanning(false); setDCorrBusy({}); }
         else setDPlanning(true);
         setDLoadError("");
       } catch (e: any) { setDLoadError(e?.message || "Failed to load your Direct job — retrying…"); }
@@ -420,7 +420,7 @@ export default function Narrate() {
     if (!dJobId || !text) { toast.error("Paste the correction first — e.g. the correct wording the speaker used"); return; }
     setDCorrBusy((p) => ({ ...p, [instructionIndex]: true }));
     setDPlanning(true);
-    setDPlan((p: any) => (p ? { ...p, defects: [], provider_error: null, task_status: "processing", progress_message: "Retrying with your correction…" } : p));
+    setDPlan((p: any) => (p ? { ...p, provider_error: null, task_status: "processing", progress_message: "Retrying this moment with your correction…" } : p));
     try {
       const r = await fetch(`${API_BASE}/narrate-direct/jobs/${dJobId}/correction`, {
         method: "POST",
@@ -435,9 +435,10 @@ export default function Narrate() {
     } catch (e: any) {
       toast.error(e.message || "Correction failed");
       setDPlanning(false);
+      setDCorrBusy((p) => ({ ...p, [instructionIndex]: false }));
       await fetchDirectPlan(dJobId).catch(() => {});
     }
-    setDCorrBusy((p) => ({ ...p, [instructionIndex]: false }));
+    // success: busy flag stays until polling reaches a terminal state (cleared there)
   };
 
   const totalEst = useMemo(() => {
@@ -766,16 +767,18 @@ export default function Narrate() {
             </div>
           )}
 
-          {!dPlanning && Array.isArray(dPlan?.defects) && dPlan.defects.length > 0 && (
+          {Array.isArray(dPlan?.defects) && dPlan.defects.length > 0 && (!dPlanning || dPlan.defects.some((d: any) => d.code === "MATCH_NOT_FOUND")) && (
             <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
               <label style={{ ...labelStyle, color: "#ef4444" }}>Fix your recording ({dPlan.defects.filter((d: any) => d.blocking).length} blocking)</label>
+              {dPlan.provider_error && <div style={{ fontSize: "0.75rem", color: "#fbbf24", marginBottom: "0.5rem" }}>Latest run failed above — defects below are from the previous run. The correction box still applies.</div>}
+              {dPlanning && <div style={{ fontSize: "0.75rem", color: "#aaa", marginBottom: "0.5rem" }}>Retrying with your correction… spinner follows the worker's live progress above.</div>}
               {dPlan.defects.map((d: any, i: number) => (
                 <div key={i} style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "8px", padding: "0.5rem 0.7rem", marginBottom: "0.4rem", fontSize: "0.8rem", color: "#ddd" }}>
                   <b style={{ color: "#ef4444" }}>{d.code}</b> — {d.message}
                   {d.say_exactly && <div style={{ marginTop: "0.25rem", color: "#fbbf24" }}>Say exactly: “{d.say_exactly}” at that point, then re-upload / retry.</div>}
                   {(d.code === "MATCH_NOT_FOUND") && (() => {
                     const mIdx = typeof d.instruction_index === "number" ? d.instruction_index : Math.max(0, (parseInt(String(d.message || "").match(/instruction (\d+)/)?.[1] || "1", 10) - 1));
-                    const busy = !!dCorrBusy[mIdx];
+                    const busy = !!dCorrBusy[mIdx] || dPlanning;
                     return (
                       <div style={{ marginTop: "0.5rem", background: "#0c0c0f", border: "1px solid rgba(255,255,255,0.12)", borderRadius: "8px", padding: "0.6rem 0.7rem" }}>
                         <label style={{ fontSize: "0.78rem", color: "#fff", fontWeight: 700 }}>AI couldn't find this moment — tell it the correct wording (transcript mishearings included)</label>

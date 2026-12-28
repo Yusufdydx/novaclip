@@ -472,6 +472,28 @@ async fn store_provider_error(db: &DbPool, task_id: &str, stage: &str, error: &s
 
 /// Worker-side Gemini JSON call. Errors are returned verbatim (full provider
 /// body) so they can be stored/shown untruncated (D17).
+/// Salvage a truncated Call-B style JSON reply (output-token cutoff inside
+/// a huge verbatim matched_text). Extracts found/start/end/confidence and
+/// whatever matched_text prefix survived; the caller re-validates against
+/// the source sentences and substitutes verbatim text when fuzzy-only.
+fn salvage_truncated_call_b(content: &str) -> Option<Value> {
+    fn num_after(content: &str, key: &str) -> Option<f64> {
+        let i = content.find(key)? + key.len();
+        let rest = content[i..].trim_start().trim_start_matches(':').trim_start();
+        let tok: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+        tok.parse::<f64>().ok()
+    }
+    let ss = num_after(content, "\"start_sentence\"")? as usize;
+    let es = num_after(content, "\"end_sentence\"")? as usize;
+    let conf = num_after(content, "\"confidence\"").unwrap_or(0.5).clamp(0.0, 1.0);
+    let found = content.contains("\"found\": true") || content.contains("\"found\":true");
+    let matched = content.find("\"matched_text\"")
+        .and_then(|i| content[i..].find('"').map(|q| i + q))
+        .map(|q| content[q + 1..].trim_end_matches(|c| c == '"' || c == '}' || c == ',').to_string())
+        .unwrap_or_default();
+    Some(json!({"found": found, "start_sentence": ss, "end_sentence": es, "confidence": conf, "matched_text": matched, "salvaged_from_truncation": true}))
+}
+
 async fn gemini_json_worker(
     cfg: &PipelineConfig,
     system: &str,
@@ -529,8 +551,13 @@ async fn gemini_json_worker(
         .trim_end_matches("```")
         .trim()
         .to_string();
-    serde_json::from_str(&content)
-        .map_err(|e| format!("Gemini JSON parse error: {} — raw: {}", e, content))
+    match serde_json::from_str(&content) {
+        Ok(v) => Ok(v),
+        Err(e) => match salvage_truncated_call_b(&content) {
+            Some(v) => { tracing::warn!("Gemini JSON truncated; salvaged Call-B fields ({} chars)", content.len()); Ok(v) }
+            None => Err(format!("Gemini JSON parse error: {} — raw: {}", e, content)),
+        },
+    }
 }
 
 async fn gemini_or_store(
@@ -1121,10 +1148,10 @@ instruction_index: None,
                 let listing: Vec<String> = source_sentences[*w_lo..=*w_hi].iter()
                     .map(|s| format!("[{}] {}…{}", s.index, fmt_mmss(s.start), s.text))
                     .collect();
-                let system = "You locate the exact moment in a video transcript that a narration instruction describes. Return ONLY JSON: {\"found\": bool, \"start_sentence\": int, \"end_sentence\": int, \"confidence\": 0..1, \"matched_text\": string, \"reasoning\": string}. Indices MUST be sentence numbers from the list. matched_text MUST copy the cited sentences VERBATIM from the list (even if the transcript misspells/mishears words). The transcript may mishear proper names and words (e.g. it may write 'grown academy' where the speaker said 'GR Academy') — if the instruction quote differs from a span only by such mishearings, still return found=true with that span. If nothing matches, return found=false but still fill start_sentence/end_sentence/matched_text with your BEST candidate span (verbatim, confidence <= 0.5). Prefer the span whose meaning matches the instruction; keep it short (whole sentences only).";
+                let system = "You locate the exact moment in a video transcript that a narration instruction describes. Return ONLY JSON: {\"found\": bool, \"start_sentence\": int, \"end_sentence\": int, \"confidence\": 0..1, \"matched_text\": string, \"reasoning\": string}. Indices MUST be sentence numbers from the list. matched_text MUST copy the cited sentences VERBATIM from the list (even if the transcript misspells/mishears words) but be AT MOST ~240 characters: quote only the shortest phrase spanning the start-quote to the end-quote, NEVER whole long sentences (some transcript sentences run for minutes — quoting them blows up the reply). The transcript may mishear proper names and words (e.g. it may write 'grown academy' where the speaker said 'GR Academy') — if the instruction quote differs from a span only by such mishearings, still return found=true with that span. If nothing matches, return found=false but still fill start_sentence/end_sentence/matched_text with your BEST candidate span (verbatim, confidence <= 0.5). Prefer the span whose meaning matches the instruction; keep it short (whole sentences only).";
                 let corr_note = corrections_map.get(&ii).map(|c| format!("\n\nUSER CORRECTION (authoritative — the user is correcting a transcript mishearing; trust this over the instruction wording):\n{}", c)).unwrap_or_default();
                 let user = format!("INSTRUCTION:\n{}\n{}\n\nSOURCE SENTENCES:\n{}", iv.instr_text, corr_note, listing.join("\n"));
-                let v = gemini_or_store(db, task_id_str, cfg, "call_b_match", system, user, 2048).await?;
+                let v = gemini_or_store(db, task_id_str, cfg, "call_b_match", system, user, 4096).await?;
                 {
                     let ss = v["start_sentence"].as_u64().unwrap_or(0) as usize;
                     let es = v["end_sentence"].as_u64().unwrap_or(0) as usize;
@@ -1747,6 +1774,19 @@ mod tests {
 
     fn sent(index: usize, text: &str) -> SourceSentence {
         SourceSentence { index, start: (index * 10) as f64, end: (index * 10 + 5) as f64, text: text.to_string(), word_start_idx: 0, word_end_idx: 0, segmentation: "punct".to_string() }
+    }
+
+    #[test]
+    fn salvage_truncated_call_b_recovers_fields() {
+        // Live case: reply cut off inside a giant verbatim matched_text
+        let raw = "{\"found\": true, \"start_sentence\": 79, \"end_sentence\": 80, \"confidence\": 1, \"matched_text\": \"I had a plan. I said, okay. Why don't I use money, borrow money instead of paying house rent? So that was what came to my";
+        let v = salvage_truncated_call_b(raw).expect("salvaged");
+        assert_eq!(v["found"], json!(true));
+        assert_eq!(v["start_sentence"], json!(79));
+        assert_eq!(v["end_sentence"], json!(80));
+        assert_eq!(v["confidence"], json!(1.0));
+        assert!(v["matched_text"].as_str().unwrap().contains("I had a plan"));
+        assert!(salvage_truncated_call_b("{\"complete\": true}").is_none());
     }
 
     #[test]
