@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
-import { ArrowLeft, ExternalLink, Trash2, Search, Play, X, Video, Film, Wand2, RefreshCw } from "lucide-react";
+import { ArrowLeft, ExternalLink, Trash2, Search, Play, X, Video, Film, Wand2, RefreshCw, Download, Link2 } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
 import { api, API_BASE } from "@/lib/api";
@@ -456,6 +456,18 @@ export default function History() {
                           <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.72rem", color: "#aaa" }}>
                             <span>{clip.duration.toFixed(1)}s</span>
                             <span style={{ color: selectedAccent, fontWeight: 700 }}>Score: {clip.virality_score}</span>
+                          </div>
+                          <div style={{ display: "flex", gap: "0.4rem", marginTop: "0.5rem" }}>
+                            <a href={fileUrl} download={clip.filename} className="btn btn-primary btn-sm" style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", flex: 1, justifyContent: "center" }}>
+                              <Download size={12} /> Download
+                            </a>
+                            <button type="button" className="btn btn-secondary btn-sm" style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }} onClick={async () => {
+                              const link = `${window.location.origin}/tasks/${selectedTask.id}/clips/${clip.id}/file/${clip.filename}`;
+                              try { await navigator.clipboard.writeText(link); toast.success("Direct .mp4 link copied (no login needed)"); }
+                              catch { toast.error(`Copy failed — link: ${link}`); }
+                            }}>
+                              <Link2 size={12} /> Copy .mp4 link
+                            </button>
                           </div>
                         </div>
                       </div>

@@ -4,6 +4,7 @@ import { Mic, Sparkles, Scissors, Upload, X, ChevronUp, ChevronDown, Check, Refr
 import { toast } from "sonner";
 import { api, API_BASE } from "../lib/api";
 import LibraryPicker, { type LibraryClip } from "../components/LibraryPicker";
+import CropDragModal from "../components/CropDragModal";
 
 const VOICES = [
   { id: "aura-2-orion-en", label: "Male English (default)" },
@@ -78,7 +79,8 @@ export default function Narrate() {
   const [dPlanning, setDPlanning] = useState(false);
   const [dRunSeq, setDRunSeq] = useState(0);
   const [dPlan, setDPlan] = useState<any>(null);
-  const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean }>>({});
+  const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean; keyframes?: { t: number; x_frac: number }[] }>>({});
+  const [cropModalSeg, setCropModalSeg] = useState<number | null>(null);
   const [dCorrections, setDCorrections] = useState<Record<number, string>>({});
   const [dCorrBusy, setDCorrBusy] = useState<Record<number, boolean>>({});
 
@@ -273,6 +275,7 @@ export default function Narrate() {
         es: s.end_sentence ?? 0,
         crop: s.crop || "center",
         acked: !!s.acked,
+        keyframes: Array.isArray(s.crop_keyframes) && s.crop_keyframes.length ? s.crop_keyframes : undefined,
       };
     });
     setEvEdits(init);
@@ -353,6 +356,8 @@ export default function Narrate() {
           }
           seg.crop = ed.crop;
           seg.acked = !!ed.acked;
+          if (ed.keyframes && ed.keyframes.length) seg.crop_keyframes = ed.keyframes;
+          else delete seg.crop_keyframes;
         }
         seg.final_start = cursor;
         cursor += Math.max(0, (seg.source_end ?? 0) - (seg.source_start ?? 0));
@@ -818,6 +823,7 @@ export default function Narrate() {
                         {Array.isArray(s.flags) && s.flags.map((f: string) => <span key={f} style={{ background: "rgba(251,191,36,0.15)", color: "#fbbf24", borderRadius: "6px", padding: "0.1rem 0.4rem", fontWeight: 700 }}>{f}</span>)}
                         <label>Sentences <input type="number" value={ed.ss} onChange={(e) => setEd({ ss: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /> → <input type="number" value={ed.es} onChange={(e) => setEd({ es: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /></label>
                         <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="auto">Auto (rotate)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setCropModalSeg(s.instruction_index)} title="Custom: drag the 9:16 frame over source screenshots (start/mid/end)" style={{ color: "#22d3ee", fontWeight: 700 }}>Custom{ed.keyframes?.length ? " ✓" : ""}</button>
                         {lowConf && (
                           <label style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", cursor: "pointer", fontWeight: 700, color: "#fbbf24" }}>
                             <input type="checkbox" checked={ed.acked} onChange={(e) => setEd({ acked: e.target.checked })} style={{ accentColor: "var(--accent)" }} /> I reviewed this low-confidence match
@@ -828,6 +834,41 @@ export default function Narrate() {
                   );
                 })}
               </div>
+              {cropModalSeg !== null && dJobId && (() => {
+                const seg = (dPlan.edl.segments || []).find((x: any) => x.type === "evidence" && x.instruction_index === cropModalSeg);
+                if (!seg) return null;
+                const dur = Math.max(0, (seg.source_end ?? 0) - (seg.source_start ?? 0));
+                const FR = [0.02, 0.5, 0.98];
+                const xAt = (frac: number): number => {
+                  const kfs = (evEdits[cropModalSeg]?.keyframes || seg.crop_keyframes || []) as { t: number; x_frac: number }[];
+                  if (!kfs.length) { const c = evEdits[cropModalSeg]?.crop || seg.crop || "center"; return c === "left" ? 0 : c === "right" ? 1 : c === "auto" ? [0, 0.5, 1][cropModalSeg % 3] : 0.5; }
+                  const t = frac * dur;
+                  const sorted = [...kfs].sort((a, b) => a.t - b.t);
+                  if (t <= sorted[0].t) return sorted[0].x_frac;
+                  const last = sorted[sorted.length - 1];
+                  if (t >= last.t) return last.x_frac;
+                  for (let i = 0; i < sorted.length - 1; i++) { const a = sorted[i], b = sorted[i + 1]; if (t >= a.t && t <= b.t) return b.t === a.t ? b.x_frac : a.x_frac + (b.x_frac - a.x_frac) * ((t - a.t) / (b.t - a.t)); }
+                  return 0.5;
+                };
+                return (
+                  <CropDragModal
+                    title={`Custom crop — moment ${cropModalSeg + 1}`}
+                    frames={[
+                      { label: "Start", url: `${API_BASE}/narrate-direct/jobs/${dJobId}/frame?seg=${cropModalSeg}&t=0.02` },
+                      { label: "Middle", url: `${API_BASE}/narrate-direct/jobs/${dJobId}/frame?seg=${cropModalSeg}&t=0.5` },
+                      { label: "End", url: `${API_BASE}/narrate-direct/jobs/${dJobId}/frame?seg=${cropModalSeg}&t=0.98` },
+                    ]}
+                    initialX={FR.map(xAt)}
+                    onSave={(xs) => {
+                      const keyframes = xs.map((x, i) => ({ t: FR[i] * dur, x_frac: x }));
+                      setEvEdits((p) => ({ ...p, [cropModalSeg]: { ...(p[cropModalSeg] || evEdits[cropModalSeg]), keyframes } }));
+                      setCropModalSeg(null);
+                      toast.success("Custom positions saved in the plan — they render with Save edits & render");
+                    }}
+                    onClose={() => setCropModalSeg(null)}
+                  />
+                );
+              })()}
               <button type="button" onClick={renderDirect} disabled={!!dBusy} className="btn btn-primary" style={{ marginTop: "1rem", background: "var(--accent)", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
                 <Mic size={16} /> {dBusy || "Save edits & render Direct video"}
               </button>

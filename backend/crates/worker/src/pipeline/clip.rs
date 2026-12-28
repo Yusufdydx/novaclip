@@ -1,4 +1,4 @@
-﻿use anyhow::Result;
+﻿use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use tracing::info;
 use crate::pipeline::dedup::timestamp_to_seconds;
@@ -67,6 +67,96 @@ pub fn build_crop_filter(aspect_ratio: &str, position: &str) -> String {
         }
         _ => "".to_string(), // original — no filter
     }
+}
+
+/// Crop filter with an explicit horizontal fraction (0=leftmost … 1=rightmost
+/// travel). Same scale-then-crop geometry as build_crop_filter.
+pub fn build_crop_filter_frac(aspect_ratio: &str, x_frac: f64) -> String {
+    let f = x_frac.clamp(0.0, 1.0);
+    let fx = |w: u32| format!("(iw-{w})*{f:.4}");
+    match aspect_ratio {
+        "9:16" => format!("scale=-1:1920:flags=lanczos,crop=1080:1920:{}:0,setsar=1", fx(1080)),
+        "1:1" => format!("scale=-1:1080:flags=lanczos,crop=1080:1080:{}:0,setsar=1", fx(1080)),
+        "4:3" => format!("scale=-1:1080:flags=lanczos,crop=1440:1080:{}:0,setsar=1", fx(1440)),
+        "16:9" => "scale=1920:-1:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1".to_string(),
+        _ => "".to_string(),
+    }
+}
+
+/// Interpolated x fraction at segment-relative time `t` for sorted
+/// (t, x_frac) keyframes. Clamped to first/last outside their range.
+pub fn x_frac_at(keyframes: &[(f64, f64)], t: f64) -> f64 {
+    if keyframes.is_empty() { return 0.5; }
+    if t <= keyframes[0].0 { return keyframes[0].1.clamp(0.0, 1.0); }
+    let last = keyframes[keyframes.len() - 1];
+    if t >= last.0 { return last.1.clamp(0.0, 1.0); }
+    for w in keyframes.windows(2) {
+        let (t0, x0) = w[0];
+        let (t1, x1) = w[1];
+        if t >= t0 && t <= t1 {
+            if (t1 - t0).abs() < 1e-9 { return x1.clamp(0.0, 1.0); }
+            return (x0 + (x1 - x0) * ((t - t0) / (t1 - t0))).clamp(0.0, 1.0);
+        }
+    }
+    0.5
+}
+
+/// Render [start_secs, end_secs] of `source` as a silent video whose crop
+/// x follows the keyframes (0.5s chunks at the interpolated position,
+/// concatenated). Caller muxes audio. Returns the joined silent file.
+pub async fn render_keyframed_video(
+    source: &Path,
+    output_dir: &Path,
+    prefix: &str,
+    start_secs: f64,
+    end_secs: f64,
+    aspect_ratio: &str,
+    keyframes: &[(f64, f64)],
+) -> Result<PathBuf> {
+    tokio::fs::create_dir_all(output_dir).await?;
+    let dur = (end_secs - start_secs).max(0.1);
+    let mut kf: Vec<(f64, f64)> = keyframes.to_vec();
+    kf.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut parts: Vec<PathBuf> = Vec::new();
+    let mut t = 0.0f64;
+    let mut idx = 0usize;
+    while t < dur {
+        let chunk = 0.5f64.min(dur - t);
+        let xf = x_frac_at(&kf, t + chunk / 2.0);
+        let mut vf = build_crop_filter_frac(aspect_ratio, xf);
+        if vf.is_empty() {
+            vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1".to_string();
+        }
+        let part = output_dir.join(format!("{}-kf{:03}.mp4", prefix, idx));
+        let status = tokio::process::Command::new("ffmpeg")
+            .args(["-y", "-ss", &format!("{:.3}", start_secs + t), "-i", source.to_str().context("bad source path")?,
+                   "-t", &format!("{:.3}", chunk), "-vf", &vf, "-an",
+                   "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                   part.to_str().context("bad part path")?])
+            .status().await?;
+        if !status.success() { bail!("Keyframed chunk {} encode failed", idx); }
+        parts.push(part);
+        t += chunk;
+        idx += 1;
+    }
+    let joined = output_dir.join(format!("{}-kfjoined.mp4", prefix));
+    if parts.len() == 1 {
+        tokio::fs::copy(&parts[0], &joined).await?;
+    } else {
+        let list_path = output_dir.join(format!("{}-kflist.txt", prefix));
+        let mut list = String::new();
+        for p in &parts { list.push_str(&format!("file '{}'\n", p.to_str().unwrap_or_default().replace('\'', "'\\''"))); }
+        tokio::fs::write(&list_path, list).await?;
+        let status = tokio::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "concat", "-safe", "0", "-i", list_path.to_str().context("bad list path")?,
+                   "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                   joined.to_str().context("bad joined path")?])
+            .status().await?;
+        let _ = tokio::fs::remove_file(&list_path).await;
+        if !status.success() { bail!("Keyframed concat failed"); }
+    }
+    for p in &parts { let _ = tokio::fs::remove_file(p).await; }
+    Ok(joined)
 }
 
 /// Extract a clip from the source video using FFmpeg
@@ -140,4 +230,19 @@ pub async fn extract_clip(
 
     info!("Clip {} extracted: {}", clip_index + 1, output_path.display());
     Ok(output_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_frac_at_interpolates_between_keyframes() {
+        let kf = vec![(0.0, 0.0), (10.0, 1.0)];
+        assert!((x_frac_at(&kf, -5.0) - 0.0).abs() < 1e-9);
+        assert!((x_frac_at(&kf, 5.0) - 0.5).abs() < 1e-9);
+        assert!((x_frac_at(&kf, 99.0) - 1.0).abs() < 1e-9);
+        assert!((x_frac_at(&[], 3.0) - 0.5).abs() < 1e-9);
+        assert!(build_crop_filter_frac("9:16", 0.25).contains("crop=1080:1920:(iw-1080)*0.2500:0"));
+    }
 }

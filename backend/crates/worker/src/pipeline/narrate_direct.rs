@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use novaclip_db::DbPool;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{build_crop_filter, resolve_crop_position, slugify_title};
+use crate::pipeline::clip::{build_crop_filter, render_keyframed_video, resolve_crop_position, slugify_title};
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{
     download_youtube, extract_audio, get_video_duration, resolve_upload_path,
@@ -1590,17 +1590,35 @@ async fn render_direct(
                 let ss = seg["source_start"].as_f64().unwrap_or(0.0);
                 let se = seg["source_end"].as_f64().unwrap_or(ss);
                 let dur = (se - ss).max(0.1);
-                let crop_raw = seg["crop"].as_str().unwrap_or(&cfg.crop_position);
-                let crop = resolve_crop_position(crop_raw, seg["instruction_index"].as_u64().unwrap_or(i as u64) as usize);
-                let vf = crop_vf(&cfg.aspect_ratio, &crop, out_w, out_h);
                 let afade = format!("afade=t=in:st=0:d=0.08,afade=t=out:st={}:d=0.08", (dur - 0.08).max(0.0));
-                run_ffmpeg(&[
-                    "-y".into(), "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
-                    "-t".into(), dur.to_string(), "-vf".into(), vf, "-af".into(), afade,
-                    "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(), "-pix_fmt".into(), "yuv420p".into(),
-                    "-c:a".into(), "aac".into(), "-shortest".into(),
-                    out_path.to_str().context("bad path")?.to_string(),
-                ]).await?;
+                let kfs: Vec<(f64, f64)> = seg["crop_keyframes"].as_array()
+                    .map(|arr| arr.iter().filter_map(|k| Some((k["t"].as_f64()?, k["x_frac"].as_f64()?.clamp(0.0, 1.0)))).collect())
+                    .unwrap_or_default();
+                if !kfs.is_empty() {
+                    // User-placed keyframed crop: silent keyframed video + source audio w/ fades
+                    let prefix = format!("{}-seg{:02}-evkf", slug, i + 1);
+                    let joined = render_keyframed_video(&source_path, output_dir, &prefix, ss, se, &cfg.aspect_ratio, &kfs).await?;
+                    let res = run_ffmpeg(&[
+                        "-y".into(), "-i".into(), joined.to_str().context("bad path")?.to_string(),
+                        "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
+                        "-t".into(), dur.to_string(), "-map".into(), "0:v".into(), "-map".into(), "1:a".into(),
+                        "-af".into(), afade, "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-shortest".into(),
+                        out_path.to_str().context("bad path")?.to_string(),
+                    ]).await;
+                    let _ = tokio::fs::remove_file(&joined).await;
+                    res?;
+                } else {
+                    let crop_raw = seg["crop"].as_str().unwrap_or(&cfg.crop_position);
+                    let crop = resolve_crop_position(crop_raw, seg["instruction_index"].as_u64().unwrap_or(i as u64) as usize);
+                    let vf = crop_vf(&cfg.aspect_ratio, &crop, out_w, out_h);
+                    run_ffmpeg(&[
+                        "-y".into(), "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
+                        "-t".into(), dur.to_string(), "-vf".into(), vf, "-af".into(), afade,
+                        "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(), "-pix_fmt".into(), "yuv420p".into(),
+                        "-c:a".into(), "aac".into(), "-shortest".into(),
+                        out_path.to_str().context("bad path")?.to_string(),
+                    ]).await?;
+                }
             }
             _ => continue,
         }
@@ -1617,31 +1635,41 @@ async fn render_direct(
         bail!("Direct render produced no segments");
     }
 
-    // final assembly (normalize + concat, same pattern as narrate.rs)
-    emit_progress(db, task_id_str, 85, "Assembling final video…", "processing").await;
+    // final assembly: normalize each segment with per-segment progress
+    // (85-95 band), then concat-copy (identical params => no re-encode).
     let assembled = output_dir.join(format!("{}-assembled.mp4", slug));
-    let mut args: Vec<String> = vec!["-y".into()];
-    for s in &seg_files {
-        args.push("-i".into());
-        args.push(s.to_str().context("bad path")?.to_string());
+    let seg_total = seg_files.len().max(1);
+    let mut norm_files: Vec<PathBuf> = Vec::new();
+    for (i, s) in seg_files.iter().enumerate() {
+        if check_cancelled(db, task_id_str).await { return Ok(()); }
+        let pct = 85 + ((i * 10 / seg_total) as i32).min(9);
+        emit_progress(db, task_id_str, pct, &format!("Assembling final video… segment {} of {}", i + 1, seg_total), "processing").await;
+        let norm = output_dir.join(format!("{}-norm{:02}.mp4", slug, i + 1));
+        run_ffmpeg(&[
+            "-y".into(), "-i".into(), s.to_str().context("bad path")?.to_string(),
+            "-vf".into(), format!("scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"),
+            "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(),
+            "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-ar".into(), "44100".into(),
+            norm.to_str().context("bad path")?.to_string(),
+        ]).await?;
+        norm_files.push(norm);
     }
-    let mut filter = String::new();
-    let mut pads = String::new();
-    for i in 0..seg_files.len() {
-        filter.push_str(&format!(
-            "[{i}:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{i}];[{i}:a]aresample=44100[a{i}];"
-        ));
-        pads.push_str(&format!("[v{i}][a{i}]"));
+    emit_progress(db, task_id_str, 95, "Assembling final video… joining segments", "processing").await;
+    {
+        let list_path = output_dir.join(format!("{}-asm-list.txt", slug));
+        let mut list = String::new();
+        for f in &norm_files { list.push_str(&format!("file '{}'\n", f.to_str().unwrap_or_default().replace('\'', "'\\''"))); }
+        tokio::fs::write(&list_path, list).await?;
+        let res = run_ffmpeg(&[
+            "-y".into(), "-f".into(), "concat".into(), "-safe".into(), "0".into(),
+            "-i".into(), list_path.to_str().context("bad path")?.to_string(),
+            "-c".into(), "copy".into(), assembled.to_str().context("bad path")?.to_string(),
+        ]).await;
+        let _ = tokio::fs::remove_file(&list_path).await;
+        res?;
     }
-    filter.push_str(&format!("{}concat=n={}:v=1:a=1[vcat][a]", pads, seg_files.len()));
-    args.extend(["-filter_complex".into(), filter, "-map".into(), "[vcat]".into(), "-map".into(), "[a]".into()]);
-    args.extend([
-        "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(),
-        "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-movflags".into(), "+faststart".into(),
-        assembled.to_str().context("bad path")?.to_string(),
-    ]);
-    run_ffmpeg(&args).await?;
     for f in &seg_files { let _ = tokio::fs::remove_file(f).await; }
+    for f in &norm_files { let _ = tokio::fs::remove_file(f).await; }
 
     // merged captions: single burn on the assembled final file
     let mut style = get_caption_style(&cfg.caption_template, &cfg.font_family, cfg.font_size, &cfg.font_color);

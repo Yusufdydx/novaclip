@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, patch, post},
     Json, Router,
 };
@@ -17,6 +17,7 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/edl", patch(patch_edl))
         .route("/narrate-direct/jobs/{id}/render", post(render_job))
         .route("/narrate-direct/jobs/{id}/correction", post(submit_correction))
+        .route("/narrate-direct/jobs/{id}/frame", get(evidence_frame))
 }
 
 #[derive(Deserialize)]
@@ -348,6 +349,44 @@ async fn submit_correction(
     state.job_tx.send(uid).await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;
     Ok(Json(json!({"task_id": id, "message": "Correction saved; planning re-queued"})))
+}
+
+/// One JPEG frame from the retained SOURCE video at fraction t through an
+/// evidence segment — for the Custom drag-crop UI (never from a cut clip).
+async fn evidence_frame(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    let (status, source_path, _vo, _ss, _sa, _seg, _def, _m, edl_raw, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let _ = status;
+    let source = source_path.ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Source video no longer available on server (deleted or expired) — Custom placement unavailable; L/C/R still work."}))))?;
+    let source_pb = std::path::PathBuf::from(&source);
+    if !source_pb.exists() {
+        return Err((StatusCode::NOT_FOUND, Json(json!({"error": "Source video no longer available on server (deleted or expired) — Custom placement unavailable; L/C/R still work."}))));
+    }
+    let seg_idx: usize = params.get("seg").and_then(|v| v.parse().ok()).ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "seg query param required"}))))?;
+    let t: f64 = params.get("t").and_then(|v| v.parse().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
+    let edl: Value = edl_raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+    let seg = edl["segments"].as_array().and_then(|segs| segs.iter().find(|s| s["type"] == "evidence" && s["instruction_index"].as_u64() == Some(seg_idx as u64)))
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Evidence segment not found in plan"}))))?
+        .clone();
+    let ss = seg["source_start"].as_f64().unwrap_or(0.0);
+    let en = seg["source_end"].as_f64().unwrap_or(ss);
+    let at = ss + t * (en - ss).max(0.0);
+    let pct = (t * 100.0).round() as i32;
+    let cache_dir = std::env::temp_dir().join("novaclip-frames");
+    let cache = cache_dir.join(format!("{}-seg{}-{}.jpg", &id[..8.min(id.len())], seg_idx, pct));
+    if !cache.exists() {
+        novaclip_worker::pipeline::edit::grab_source_frame(&source_pb, at, &cache).await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to grab source frame: {}", e)}))))?;
+    }
+    let bytes = tokio::fs::read(&cache).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    Ok(([(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("image/jpeg"),
+    )], bytes))
 }
 
 async fn retry_plan(

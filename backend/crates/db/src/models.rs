@@ -99,6 +99,8 @@ pub struct GeneratedClip {
     /// JSON word timings relative to the clip start
     #[serde(skip_serializing)]
     pub words_json: Option<String>,
+    /// Manual Custom crop keyframes [{t,x_frac}] (seconds relative to clip), when set by the user
+    pub crop_keyframes_json: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

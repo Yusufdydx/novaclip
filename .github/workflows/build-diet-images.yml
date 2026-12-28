@@ -56,6 +56,18 @@ jobs:
             exit $code
           fi
 
+      - name: Cargo test (worker unit tests)
+        if: success()
+        working-directory: ./backend
+        run: |
+          set +e
+          cargo test -p novaclip-worker --lib 2>&1 | tee /tmp/cargo-test.log
+          code=${PIPESTATUS[0]}
+          if [ $code -ne 0 ]; then
+            grep -A8 "^error\|^failures:" /tmp/cargo-test.log | head -80
+            exit $code
+          fi
+
       - name: Set up Node
         if: success()
         uses: actions/setup-node@v4
@@ -77,6 +89,9 @@ jobs:
         run: |
           sed -e 's/\x1b\[[0-9;]*m//g' /tmp/cargo-check.log > /tmp/cargo-clean.log 2>/dev/null || true
           grep -A8 "^error" /tmp/cargo-clean.log > CARGO_ERRORS.txt || tail -80 /tmp/cargo-clean.log > CARGO_ERRORS.txt
+          if [ -f /tmp/cargo-test.log ]; then
+            sed -e 's/\x1b\[[0-9;]*m//g' /tmp/cargo-test.log >> CARGO_ERRORS.txt
+          fi
           if [ -f /tmp/frontend-build.log ]; then
             sed -e 's/\x1b\[[0-9;]*m//g' /tmp/frontend-build.log >> CARGO_ERRORS.txt
           fi

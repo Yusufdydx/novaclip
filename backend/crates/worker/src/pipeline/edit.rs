@@ -8,7 +8,8 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::extract_clip;
+use crate::pipeline::clip::{extract_clip, render_keyframed_video};
+use crate::pipeline::dedup::timestamp_to_seconds;
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{extract_video_id, resolve_upload_path};
 use crate::pipeline::originality::apply_originality_boost;
@@ -55,6 +56,50 @@ pub async fn list_clips(db: &DbPool, task_id: &str) -> Result<Vec<GeneratedClip>
     .bind(task_id)
     .fetch_all(db)
     .await?)
+}
+
+/// One user-placed Custom-crop keyframe (t = seconds from segment start).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CropKeyframe {
+    pub t: f64,
+    pub x_frac: f64,
+}
+
+/// Retained-source resolution shared by recrop and source-frame grabs.
+pub fn locate_source(task: &Task, temp_dir: &str) -> Result<PathBuf> {
+    if task.source_type == "upload" || task.source_url.starts_with("upload://") {
+        Ok(resolve_upload_path(&task.source_url, temp_dir))
+    } else if let Some(vid) = extract_video_id(&task.source_url) {
+        let direct = PathBuf::from(temp_dir).join(format!("{}.mp4", vid));
+        if direct.exists() {
+            Ok(direct)
+        } else {
+            let mut found = direct.clone();
+            if let Ok(mut rd) = std::fs::read_dir(temp_dir) {
+                while let Ok(Some(entry)) = rd.next_entry() {
+                    let p = entry.path();
+                    if p.file_stem().map(|s| s == vid.as_str()).unwrap_or(false) {
+                        found = p;
+                        break;
+                    }
+                }
+            }
+            Ok(found)
+        }
+    } else {
+        bail!("Cannot locate source file for this task")
+    }
+}
+
+/// Grab one JPEG frame from `source` at `at_secs` (UI preview only).
+pub async fn grab_source_frame(source: &Path, at_secs: f64, out: &Path) -> Result<()> {
+    if let Some(parent) = out.parent() { tokio::fs::create_dir_all(parent).await?; }
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-ss", &format!("{:.3}", at_secs.max(0.0)), "-i", source.to_str().context("bad source path")?,
+               "-frames:v", "1", "-vf", "scale='min(960,iw)':-1", "-q:v", "3", out.to_str().context("bad frame path")?])
+        .status().await?;
+    if !status.success() { bail!("Failed to grab source frame"); }
+    Ok(())
 }
 
 pub async fn get_clip(db: &DbPool, task_id: &str, clip_id: &str) -> Result<GeneratedClip> {
@@ -168,36 +213,17 @@ async fn save_video(db: &DbPool, clip_id: &str, file: &Path, clean: Option<&str>
 /// Re-render a clip from the retained source with a new crop position (left/center/right).
 /// Replaces the clip's files atomically-ish: extracts fresh raw, re-burns captions if the
 /// task had them, updates the DB row, then deletes superseded files.
-pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: &str) -> Result<String> {
-    if !matches!(position, "left" | "center" | "right") {
-        bail!("position must be left, center, or right");
+pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: &str, keyframes: Option<&[CropKeyframe]>) -> Result<String> {
+    let is_custom = position == "custom";
+    if !is_custom && !matches!(position, "left" | "center" | "right") {
+        bail!("position must be left, center, right, or custom");
+    }
+    if is_custom && keyframes.map(|k| k.is_empty()).unwrap_or(true) {
+        bail!("custom crop requires at least one keyframe");
     }
     let task = get_task(db, task_id).await?;
     let temp_dir = std::env::var("TEMP_DIR").unwrap_or_else(|_| "temp".into());
-
-    let source = if task.source_type == "upload" || task.source_url.starts_with("upload://") {
-        resolve_upload_path(&task.source_url, &temp_dir)
-    } else if let Some(vid) = extract_video_id(&task.source_url) {
-        let direct = PathBuf::from(&temp_dir).join(format!("{}.mp4", vid));
-        if direct.exists() {
-            direct
-        } else {
-            // Fall back to any downloaded file whose stem matches the video id.
-            let mut found = direct.clone();
-            if let Ok(mut rd) = tokio::fs::read_dir(&temp_dir).await {
-                while let Ok(Some(entry)) = rd.next_entry().await {
-                    let p = entry.path();
-                    if p.file_stem().map(|s| s == vid.as_str()).unwrap_or(false) {
-                        found = p;
-                        break;
-                    }
-                }
-            }
-            found
-        }
-    } else {
-        bail!("Cannot locate source file for this task");
-    };
+    let source = locate_source(&task, &temp_dir)?;
     if !source.exists() {
         bail!("Source video no longer available on server (deleted or expired)");
     }
@@ -213,11 +239,32 @@ pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: 
         _ => "clip".to_string(),
     };
 
-    let raw = extract_clip(
-        &source, &output_dir, clip.clip_order, &clip.start_time, &clip.end_time,
-        &task.aspect_ratio, task_id, false, &slug, position,
-    )
-    .await?;
+    let raw = if is_custom {
+        let kfs: Vec<(f64, f64)> = keyframes.unwrap_or_default().iter()
+            .map(|k| (k.t.max(0.0), k.x_frac.clamp(0.0, 1.0))).collect();
+        let start_secs = timestamp_to_seconds(&clip.start_time);
+        let end_secs = timestamp_to_seconds(&clip.end_time);
+        let prefix = format!("{}-clip{:02}", slug, clip.clip_order + 1);
+        let joined = render_keyframed_video(&source, &output_dir, &prefix, start_secs, end_secs, &task.aspect_ratio, &kfs).await?;
+        let out_name = output_dir.join(format!("{}.mp4", prefix));
+        let dur = (end_secs - start_secs).max(0.1);
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-i", joined.to_str().context("bad joined path")?,
+                   "-ss", &format!("{:.3}", start_secs), "-i", source.to_str().context("bad source path")?,
+                   "-t", &format!("{:.3}", dur), "-map", "0:v", "-map", "1:a",
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                   out_name.to_str().context("bad out path")?])
+            .status().await?;
+        let _ = tokio::fs::remove_file(&joined).await;
+        if !status.success() { bail!("Custom crop audio mux failed"); }
+        out_name
+    } else {
+        extract_clip(
+            &source, &output_dir, clip.clip_order, &clip.start_time, &clip.end_time,
+            &task.aspect_ratio, task_id, false, &slug, position,
+        )
+        .await?
+    };
 
     let mut final_path = raw.clone();
     let mut new_clean: Option<PathBuf> = None;
@@ -256,6 +303,11 @@ pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: 
         .collect();
     let clean_str = new_clean.as_ref().map(|p| p.to_str().unwrap_or_default().to_string());
     save_video(db, &clip.id, &final_path, clean_str.as_deref()).await?;
+    let kf_json: Option<String> = if is_custom {
+        Some(serde_json::to_string(keyframes.unwrap_or_default())?)
+    } else { None };
+    let _ = sqlx::query("UPDATE generated_clips SET crop_keyframes_json = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(&kf_json).bind(&clip.id).execute(db).await;
     for old in old_paths {
         let keep = old == utf8(&final_path).unwrap_or_default()
             || clean_str.as_deref() == Some(old.as_str());

@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
 import { api, API_BASE } from "@/lib/api";
 import { createTaskSSE } from "@/lib/sse";
+import CropDragModal from "@/components/CropDragModal";
 
 interface Clip {
   id: string;
@@ -148,6 +149,38 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
     }
   };
 
+  const [showCrop, setShowCrop] = useState(false);
+  const [cropSaving, setCropSaving] = useState(false);
+  const CROP_FRACS = [0.02, 0.5, 0.98];
+  const xAtFrac = (frac: number): number => {
+    try {
+      const kfs = JSON.parse((clip as any).crop_keyframes_json || "[]") as { t: number; x_frac: number }[];
+      if (!kfs.length) return 0.5;
+      const t = frac * (clip.duration || 0);
+      const sorted = [...kfs].sort((a, b) => a.t - b.t);
+      if (t <= sorted[0].t) return sorted[0].x_frac;
+      const last = sorted[sorted.length - 1];
+      if (t >= last.t) return last.x_frac;
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i], b = sorted[i + 1];
+        if (t >= a.t && t <= b.t) return b.t === a.t ? b.x_frac : a.x_frac + (b.x_frac - a.x_frac) * ((t - a.t) / (b.t - a.t));
+      }
+    } catch {}
+    return 0.5;
+  };
+  const saveCustomCrop = async (xs: number[]) => {
+    setCropSaving(true);
+    try {
+      const keyframes = xs.map((x, i) => ({ t: CROP_FRACS[i] * (clip.duration || 0), x_frac: x }));
+      await api.recropCustom(taskId, clip.id, keyframes);
+      toast.success("Custom crop saved — clip re-rendered");
+      window.location.reload();
+    } catch (err: any) {
+      toast.error(err.message || "Custom crop failed");
+      setCropSaving(false);
+    }
+  };
+
   const deleteClip = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!confirm("Delete this clip?")) return;
@@ -273,6 +306,9 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
           <button className="btn btn-ghost btn-sm" onClick={(e) => { e.stopPropagation(); onPublish(); }} title="Publish to social" style={{ background: "rgba(244,63,94,0.12)", color: "#fb7185", display: "flex", alignItems: "center", gap: "0.3rem", flexShrink: 0, padding: "0.5rem 0.75rem" }}>
             <Upload size={13} /> Publish
           </button>
+          <button className="btn btn-ghost btn-sm" onClick={(e) => { e.stopPropagation(); setShowCrop(true); }} title="Custom: drag the 9:16 frame over source screenshots" style={{ color: "#22d3ee", flexShrink: 0, padding: "0.5rem 0.55rem", fontSize: "0.72rem", fontWeight: 700 }}>
+            Custom
+          </button>
           {(["left", "center", "right"] as const).map((pos) => (
             <button key={pos} className="btn btn-ghost btn-sm" onClick={(e) => recrop(pos, e)} title={`Re-crop ${pos}`} style={{ color: "#aaa", flexShrink: 0, padding: "0.5rem 0.55rem", fontSize: "0.72rem", fontWeight: 700, textTransform: "capitalize" }}>
               {pos === "left" ? "◀ L" : pos === "right" ? "R ▶" : "C"}
@@ -283,6 +319,20 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
           </button>
         </div>
       </div>
+      {showCrop && (
+        <CropDragModal
+          title={`Custom crop — ${clip.filename}`}
+          frames={[
+            { label: "Start", url: `${API_BASE}/tasks/${taskId}/clips/${clip.id}/source-frame?t=0.02` },
+            { label: "Middle", url: `${API_BASE}/tasks/${taskId}/clips/${clip.id}/source-frame?t=0.5` },
+            { label: "End", url: `${API_BASE}/tasks/${taskId}/clips/${clip.id}/source-frame?t=0.98` },
+          ]}
+          initialX={CROP_FRACS.map(xAtFrac)}
+          saving={cropSaving}
+          onSave={saveCustomCrop}
+          onClose={() => setShowCrop(false)}
+        />
+      )}
     </motion.div>
   );
 }
@@ -494,6 +544,19 @@ export default function TaskPage() {
   const isNarrateDirect = task?.source_type === "narrate-direct";
   const isNarrate = isNarrateDirect || task?.source_type === "narrate" || task?.source_url?.startsWith("narrate://");
   const [retrying, setRetrying] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshTask = async () => {
+    if (!id || refreshing) return;
+    setRefreshing(true);
+    try {
+      const t = await api.getTask(id);
+      setTask(t); setStatus(t.status); setProgress(t.progress || 0); setMessage(t.progress_message || "");
+      toast.success(`Status refreshed: ${t.status}${typeof t.progress === "number" ? ` ${t.progress}%` : ""}`);
+    } catch (e: any) {
+      toast.error(e.message || "Refresh failed");
+    }
+    setRefreshing(false);
+  };
   const [directErr, setDirectErr] = useState("");
   const isFailedStatus = status === "error" || status === "failed";
   useEffect(() => {
@@ -594,6 +657,9 @@ export default function TaskPage() {
             </div>
           </div>
 
+          <button type="button" className="btn btn-ghost btn-sm" onClick={refreshTask} disabled={refreshing} title="Re-fetch the latest task status" style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", flexShrink: 0 }}>
+            {refreshing ? <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> : <RefreshCw size={14} />} {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
           <span
             style={{
               fontSize: "0.78rem", fontWeight: 900, textTransform: "uppercase", padding: "0.3rem 0.85rem", borderRadius: "999px",

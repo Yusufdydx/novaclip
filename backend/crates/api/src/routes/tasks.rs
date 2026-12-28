@@ -1431,6 +1431,7 @@ async fn delete_clip(
 #[derive(Deserialize)]
 struct RecropRequest {
     position: Option<String>,
+    keyframes: Option<Vec<novaclip_worker::pipeline::edit::CropKeyframe>>,
 }
 
 async fn recrop_clip(
@@ -1442,7 +1443,7 @@ async fn recrop_clip(
     let clip = edit::get_clip(&state.db, &task_id.to_string(), &clip_id.to_string())
         .await
         .map_err(bad_request)?;
-    let file_path = edit::recrop(&state.db, &task_id.to_string(), &clip, position)
+    let file_path = edit::recrop(&state.db, &task_id.to_string(), &clip, position, req.keyframes.as_deref())
         .await
         .map_err(bad_request)?;
     Ok(Json(json!({"message": "Clip re-cropped", "file_path": file_path, "position": position})))
