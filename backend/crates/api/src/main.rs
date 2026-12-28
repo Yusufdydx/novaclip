@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(routes::media_router().layer(DefaultBodyLimit::max(cfg.max_video_upload_bytes as usize)))
         .merge(routes::ai_edit_router())
         .merge(routes::youtube_router())
+        .merge(routes::youtube_cookies_router())
         // Thumbnail tools take base64 images, which exceed the 2 MB default.
         .merge(routes::mcp_router().layer(DefaultBodyLimit::max(30 * 1024 * 1024)))
         .layer(cors)

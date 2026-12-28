@@ -17,6 +17,9 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const [wavespeedKey, setWavespeedKey] = useState("");
   const [uploadpostKey, setUploadpostKey] = useState("");
   const [saved, setSaved] = useState(false);
+  const [ytCookies, setYtCookies] = useState("");
+  const [ytCookieMsg, setYtCookieMsg] = useState("");
+  const [ytTesting, setYtTesting] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -34,6 +37,42 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   }, [isOpen]);
 
   if (!isOpen) return null;
+
+  const handleSaveCookies = async () => {
+    setYtCookieMsg("Saving…");
+    try {
+      const r = await fetch("/youtube/cookies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: ytCookies }),
+      });
+      const d = await r.json();
+      setYtCookieMsg(r.ok ? `Saved (${d.cookies} cookies)` : `Error: ${d.error || r.status}`);
+    } catch (e) {
+      setYtCookieMsg(`Error: ${e}`);
+    }
+  };
+
+  const handleTestCookies = async () => {
+    setYtTesting(true);
+    setYtCookieMsg("Testing (metadata only, no download)…");
+    try {
+      const r = await fetch("/youtube/cookies/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const d = await r.json();
+      setYtCookieMsg(
+        d.ok
+          ? `✅ Works! "${d.title}" by ${d.uploader ?? "?"} (${d.duration ?? "?"}s)`
+          : `❌ Failed: ${d.error || "unknown error"}`
+      );
+    } catch (e) {
+      setYtCookieMsg(`Error: ${e}`);
+    }
+    setYtTesting(false);
+  };
 
   const handleSave = () => {
     localStorage.setItem("novaclip_gemini_key", geminiKey.trim());
@@ -247,6 +286,33 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
               style={{ width: "100%", fontFamily: "monospace", fontSize: "0.82rem" }}
             />
             <span style={{ fontSize: "0.7rem", color: "#888", marginTop: "0.2rem", display: "block" }}>Used for one-click publishing to TikTok, Instagram Reels, and YouTube Shorts (10 free uploads/month)</span>
+          </div>
+
+          {/* YouTube Cookies (paste + test) */}
+          <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.3rem" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.85rem", fontWeight: 600 }}>
+                <Key size={14} color="var(--accent, #FFE000)" /> YouTube Cookies (cookies.txt)
+              </label>
+            </div>
+            <textarea
+              className="input"
+              placeholder={"Paste Netscape cookies.txt here (export from your browser on youtube.com)…"}
+              value={ytCookies}
+              onChange={(e) => setYtCookies(e.target.value)}
+              rows={5}
+              style={{ width: "100%", fontFamily: "monospace", fontSize: "0.72rem" }}
+            />
+            <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.4rem" }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleSaveCookies}>Save Cookies</button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleTestCookies} disabled={ytTesting}>
+                {ytTesting ? "Testing…" : "Test Cookies"}
+              </button>
+            </div>
+            {ytCookieMsg && (
+              <span style={{ fontSize: "0.72rem", color: "#aaa", marginTop: "0.3rem", display: "block", wordBreak: "break-word" }}>{ytCookieMsg}</span>
+            )}
+            <span style={{ fontSize: "0.7rem", color: "#888", marginTop: "0.2rem", display: "block" }}>Stored only on this server and used for YouTube downloads (fixes bot-check on datacenter IPs). Test checks metadata only — no download.</span>
           </div>
         </div>
 

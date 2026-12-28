@@ -55,3 +55,4 @@ opencode.json
 Thumbs.db
 *.log
 __pycache__/
+.htpasswd-novaclip

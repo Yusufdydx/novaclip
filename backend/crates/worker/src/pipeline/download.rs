@@ -32,21 +32,41 @@ pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
 
     info!("Using yt-dlp binary at: {}", ytdlp_cmd);
 
+    // Optional YouTube cookies (diet feature): if a cookies.txt exists
+    // ($YOUTUBE_COOKIES_PATH, /app/data/cookies.txt, or data/cookies.txt),
+    // pass it to yt-dlp — required for datacenter IPs that hit bot checks.
+    let cookies_file = std::env::var("YOUTUBE_COOKIES_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty() && Path::new(p.trim()).exists())
+        .or_else(|| {
+            ["/app/data/cookies.txt", "data/cookies.txt"]
+                .iter()
+                .find(|p| Path::new(p).exists())
+                .map(|p| p.to_string())
+        });
+
+    let mut yt_args: Vec<String> = vec![
+        "--format".into(), "bestvideo*+bestaudio/best".into(),
+        "--merge-output-format".into(), "mp4".into(),
+        "--output".into(), output_template.clone(),
+        "--no-playlist".into(),
+        "--retries".into(), "5".into(),
+        "--fragment-retries".into(), "5".into(),
+        "--http-chunk-size".into(), "10M".into(),
+        "--quiet".into(),
+        "--no-warnings".into(),
+        "--add-header".into(), "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".into(),
+    ];
+    if let Some(cf) = &cookies_file {
+        yt_args.push("--cookies".into());
+        yt_args.push(cf.clone());
+        info!("Using YouTube cookies file: {}", cf);
+    }
+    yt_args.push("--".into());
+    yt_args.push(url.to_string());
+
     let output = tokio::process::Command::new(&ytdlp_cmd)
-        .args([
-            "--format", "bestvideo*+bestaudio/best",
-            "--merge-output-format", "mp4",
-            "--output", &output_template,
-            "--no-playlist",
-            "--retries", "5",
-            "--fragment-retries", "5",
-            "--http-chunk-size", "10M",
-            "--quiet",
-            "--no-warnings",
-            "--add-header", "User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "--",
-            url,
-        ])
+        .args(&yt_args)
         .output()
         .await
         .context("Failed to spawn yt-dlp. Is it installed?")?;
