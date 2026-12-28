@@ -75,8 +75,8 @@ pub fn locate_source(task: &Task, temp_dir: &str) -> Result<PathBuf> {
             Ok(direct)
         } else {
             let mut found = direct.clone();
-            if let Ok(mut rd) = std::fs::read_dir(temp_dir) {
-                while let Ok(Some(entry)) = rd.next_entry() {
+            if let Ok(rd) = std::fs::read_dir(temp_dir) {
+                for entry in rd.flatten() {
                     let p = entry.path();
                     if p.file_stem().map(|s| s == vid.as_str()).unwrap_or(false) {
                         found = p;
