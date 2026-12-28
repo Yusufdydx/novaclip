@@ -1,9 +1,17 @@
-error[E0599]: no method named `next_entry` found for struct `std::fs::ReadDir` in the current scope
-  --> crates/worker/src/pipeline/edit.rs:79:48
+error[E0689]: can't call method `clamp` on ambiguous numeric type `{float}`
+  --> crates/api/src/routes/clips.rs:83:78
    |
-79 |                 while let Ok(Some(entry)) = rd.next_entry() {
-   |                                                ^^^^^^^^^^ method not found in `std::fs::ReadDir`
+83 |     let t: f64 = params.get("t").and_then(|v| v.parse().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
+   |                                                                              ^^^^^
 
-For more information about this error, try `rustc --explain E0599`.
-warning: `novaclip-worker` (lib) generated 3 warnings
-error: could not compile `novaclip-worker` (lib) due to 1 previous error; 3 warnings emitted
+error[E0689]: can't call method `clamp` on ambiguous numeric type `{float}`
+   --> crates/api/src/routes/narrate_direct.rs:369:78
+    |
+369 |     let t: f64 = params.get("t").and_then(|v| v.parse().ok()).unwrap_or(0.5).clamp(0.0, 1.0);
+    |                                                                              ^^^^^
+
+warning: unused variable: `result`
+   --> crates/api/src/routes/tasks.rs:759:42
+    |
+--
+error: could not compile `novaclip-api` (bin "novaclip-api") due to 2 previous errors; 3 warnings emitted
