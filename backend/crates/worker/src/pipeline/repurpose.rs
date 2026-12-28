@@ -106,7 +106,7 @@ async fn resolve_source(db: &DbPool, cfg: &PipelineConfig, payload: &RepurposePa
         let video = if source_url.starts_with("upload://") {
             resolve_upload_path(&source_url, &cfg.temp_dir)
         } else {
-            download_youtube(&source_url, &cfg.temp_dir).await?
+            download_youtube(&source_url, &cfg.temp_dir, &cfg.source_quality).await?
         };
         if !video.exists() {
             anyhow::bail!("Original source video not found on disk: {}", video.display());
@@ -135,7 +135,7 @@ async fn resolve_source(db: &DbPool, cfg: &PipelineConfig, payload: &RepurposePa
     let video = if source_url.starts_with("upload://") {
         resolve_upload_path(source_url, &cfg.temp_dir)
     } else {
-        download_youtube(source_url, &cfg.temp_dir).await?
+        download_youtube(source_url, &cfg.temp_dir, &cfg.source_quality).await?
     };
     let audio = extract_audio(&video, &cfg.temp_dir).await?;
     let transcript = transcribe_audio(

@@ -124,6 +124,7 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         source_title: task.source_title.clone().unwrap_or_default(),
         aspect_ratio: task.aspect_ratio.clone(),
         crop_position: task.crop_position.clone(),
+        source_quality: task.source_quality.clone(),
         caption_pos_x: task.caption_pos_x,
         caption_pos_y: task.caption_pos_y,
         num_clips: task.num_clips,
@@ -347,7 +348,7 @@ async fn process_standard_task(
         }
         p
     } else {
-        download_youtube(&cfg.url, &cfg.temp_dir).await?
+        download_youtube(&cfg.url, &cfg.temp_dir, &cfg.source_quality).await?
     };
 
     if check_cancelled(db, task_id_str).await {

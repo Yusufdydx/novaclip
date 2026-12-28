@@ -276,6 +276,7 @@ struct CreateTaskRequest {
     source: Option<Value>,
     aspect_ratio: Option<String>,
     crop_position: Option<String>,
+    source_quality: Option<String>,
     caption_pos_x: Option<f64>,
     caption_pos_y: Option<f64>,
     num_clips: Option<i32>,
@@ -417,8 +418,8 @@ async fn create_task(
             reframe_frame_skip, reframe_layout, speaker_active_switch, split_divider,
             originality_boost, translate_language, giphy_api_key,
             studio_payload, highlight_color, caption_animation, auto_emojis,
-             watermark_position, watermark_opacity, novaedit_payload, llm_provider, repurpose_payload, crop_position, caption_pos_x, caption_pos_y)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
+             watermark_position, watermark_opacity, novaedit_payload, llm_provider, repurpose_payload, crop_position, caption_pos_x, caption_pos_y, source_quality)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#
     )
     .bind(task_id.to_string())
     .bind(&url)
@@ -462,6 +463,7 @@ async fn create_task(
     .bind(&crop_position)
     .bind(req.caption_pos_x.unwrap_or(0.5).clamp(0.05, 0.95))
     .bind(req.caption_pos_y.map(|v| v.clamp(0.05, 0.95)).unwrap_or(-1.0))
+    .bind(match req.source_quality.as_deref() { Some("720") => "720", Some("1080") => "1080", _ => "best" })
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -570,6 +572,7 @@ async fn get_task(
     });
     task_json["caption_pos_x"] = json!(task.caption_pos_x);
     task_json["caption_pos_y"] = json!(task.caption_pos_y);
+    task_json["source_quality"] = json!(task.source_quality);
     Ok(Json(task_json))
 }
 

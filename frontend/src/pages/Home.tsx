@@ -50,6 +50,7 @@ export default function Home() {
   const [uploadPct, setUploadPct] = useState(0);
   const [aspectRatio, setAspectRatio] = useState("9:16");
   const [cropPosition, setCropPosition] = useState("center");
+  const [sourceQuality, setSourceQuality] = useState("best");
   const [captionPos, setCaptionPos] = useState({ x: 0.5, y: 0.82 });
   const [showCaptionDrag, setShowCaptionDrag] = useState(false);
   const [numClips, setNumClips] = useState(5);
@@ -142,6 +143,7 @@ export default function Home() {
         source_title: sourceTitle,
         aspect_ratio: aspectRatio,
         crop_position: cropPosition,
+        source_quality: sourceQuality,
         caption_pos_x: captionPos.x,
         caption_pos_y: captionPos.y,
         num_clips: numClips,
@@ -612,6 +614,14 @@ export default function Home() {
                         <span style={{ display: "block", fontSize: "0.7rem", color: "#888", marginTop: "0.35rem", textAlign: "center", lineHeight: 1.3 }}>
                           Pick Left/Right when the speaker sits off-center. You can also adjust per clip later on the task page.
                         </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem" }}>
+                          <span style={{ fontSize: "0.72rem", color: "#aaa", fontWeight: 700, flexShrink: 0 }}>Source quality</span>
+                          <select value={sourceQuality} onChange={(e) => setSourceQuality(e.target.value)} style={{ flex: 1, background: "#0d0d11", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.4rem 0.5rem", fontSize: "0.78rem", fontWeight: 700 }}>
+                            <option value="best">Maximum (up to 4K)</option>
+                            <option value="1080">1080p</option>
+                            <option value="720">720p</option>
+                          </select>
+                        </div>
                         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem" }}>
                           <span style={{ fontSize: "0.72rem", color: "#aaa", fontWeight: 700, flexShrink: 0 }}>Caption height</span>
                           <input

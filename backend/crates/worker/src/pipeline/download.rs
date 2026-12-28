@@ -3,7 +3,12 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 /// Download a YouTube video using yt-dlp and return the local file path.
-pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
+pub async fn download_youtube(url: &str, temp_dir: &str, quality: &str) -> Result<PathBuf> {
+    let format_selector = match quality {
+        "720" => "bestvideo*[height<=720]+bestaudio/best[height<=720]/best",
+        "1080" => "bestvideo*[height<=1080]+bestaudio/best[height<=1080]/best",
+        _ => "bestvideo*+bestaudio/best",
+    };
     let is_web_url = url::Url::parse(url)
         .map(|u| matches!(u.scheme(), "http" | "https"))
         .unwrap_or(false);
@@ -38,7 +43,7 @@ pub async fn download_youtube(url: &str, temp_dir: &str) -> Result<PathBuf> {
     let cookies_file = cookies_file();
 
     let mut yt_args: Vec<String> = vec![
-        "--format".into(), "bestvideo*[height<=1080]+bestaudio/best[height<=1080]/best".into(),
+        "--format".into(), format_selector.into(),
         "--merge-output-format".into(), "mp4".into(),
         "--output".into(), output_template.clone(),
         "--no-playlist".into(),
@@ -200,6 +205,6 @@ mod tests {
 
     #[tokio::test]
     async fn option_like_urls_are_rejected() {
-        assert!(download_youtube("--version", "temp").await.is_err());
+        assert!(download_youtube("--version", "temp", "best").await.is_err());
     }
 }
