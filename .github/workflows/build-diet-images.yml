@@ -59,7 +59,8 @@ jobs:
       - name: Publish cargo errors to branch
         if: failure()
         run: |
-          grep -A8 "^error" /tmp/cargo-check.log > CARGO_ERRORS.txt || echo "no error lines captured" > CARGO_ERRORS.txt
+          sed -e 's/\x1b\[[0-9;]*m//g' /tmp/cargo-check.log > /tmp/cargo-clean.log
+          grep -A8 "^error" /tmp/cargo-clean.log > CARGO_ERRORS.txt || tail -80 /tmp/cargo-clean.log > CARGO_ERRORS.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add CARGO_ERRORS.txt
