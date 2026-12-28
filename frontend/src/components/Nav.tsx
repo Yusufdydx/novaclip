@@ -14,7 +14,7 @@ export default function Nav() {
     if (location.pathname === "/studio") return "studio";
     if (location.pathname === "/novaedit") return "novaedit";
     if (location.pathname === "/repurpose") return "repurpose";
-    if (location.pathname === "/narrate") return "narrate";
+    if (location.pathname === "/narration") return "narrate";
     if (location.pathname === "/youtube") return "youtube";
     return "clipper";
   });
@@ -33,7 +33,7 @@ export default function Nav() {
       setMode("novaedit");
       } else if (location.pathname === "/repurpose") {
       setMode("repurpose");
-      } else if (location.pathname === "/narrate") {
+      } else if (location.pathname === "/narration") {
       setMode("narrate");
       } else if (location.pathname === "/youtube") {
       setMode("youtube");
@@ -125,7 +125,7 @@ export default function Nav() {
               <Link to="/youtube" style={tabStyle("youtube")}>
                 <Youtube size={14} /> YouTube Studio
               </Link>
-              <Link to="/narrate" style={tabStyle("narrate")}>
+              <Link to="/narration" style={tabStyle("narrate")}>
                 <Mic size={14} /> Narrate
               </Link>
             </div>

@@ -45,7 +45,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         <Route path="/novaedit" element={<NovaEdit />} />
         <Route path="/repurpose" element={<Repurpose />} />
         <Route path="/youtube" element={<YouTubeStudio />} />
-        <Route path="/narrate" element={<Narrate />} />
+        <Route path="/narration" element={<Narrate />} />
         <Route path="/task/:id" element={<TaskPage />} />
         <Route path="/history" element={<History />} />
       </Routes>
