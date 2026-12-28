@@ -932,7 +932,46 @@ async fn plan_direct(
         // validate AI ranges against engine ranges
         if let Some(ranges) = v["instruction_ranges"].as_array() {
             if ranges.len() != intervals.len() {
-                defects.push(invalid_plan_defect("AI instruction_ranges count does not match detected intervals."));
+                // Quick fix: show the AI its own previous answer + the exact
+                // expected count ONCE so it can recount. This is a content
+                // correction, NOT a provider retry — transport/quota errors
+                // still surface immediately (no automatic retry anywhere).
+                // If the recount still mismatches, demote to a visible
+                // non-blocking warning: engine intervals are authoritative,
+                // so a miscount can no longer false-block a good recording.
+                let corr_system = "You previously returned a narration structure JSON, but the number of instruction_ranges was wrong. Return ONLY corrected JSON in the same schema: {\"complete\": bool, \"defects\": [], \"instruction_ranges\": [{\"instruction_index\": int, \"sentence_start\": int, \"sentence_end\": int}]} with EXACTLY the expected number of instruction_ranges — one per interval, in order, indices 0..N-1.";
+                let corr_user = format!(
+                    "EXPECTED INTERVAL COUNT: {}\nMARKER NOTES:\n{}\nYOUR PREVIOUS ANSWER:\n{}\nSENTENCES:\n{}",
+                    intervals.len(),
+                    marker_notes,
+                    serde_json::to_string(&v).unwrap_or_default(),
+                    vo_listing
+                );
+                match gemini_json_worker(cfg, corr_system, corr_user, 4096).await {
+                    Ok(v2) if v2["instruction_ranges"].as_array().map(|a| a.len()) == Some(intervals.len()) => {
+                        info!("narrate-direct Call A recount corrected ({} ranges)", intervals.len());
+                        segment_plan_json = v2;
+                    }
+                    Ok(v2) => {
+                        let got = v2["instruction_ranges"].as_array().map(|a| a.len()).unwrap_or(0);
+                        defects.push(Defect {
+                            code: "AI_RANGE_COUNT_MISMATCH".to_string(),
+                            blocking: false,
+                            after_word_idx: None,
+                            message: format!("AI returned {} instruction ranges for {} intervals even after recount — engine intervals used instead (non-blocking).", got, intervals.len()),
+                            say_exactly: None,
+                        });
+                    }
+                    Err(e) => {
+                        defects.push(Defect {
+                            code: "AI_RANGE_COUNT_MISMATCH".to_string(),
+                            blocking: false,
+                            after_word_idx: None,
+                            message: format!("AI recount unavailable ({}); engine intervals used instead (non-blocking).", e),
+                            say_exactly: None,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1083,16 +1122,6 @@ async fn plan_direct(
     let _ = output_dir;
     info!("narrate-direct plan {} -> {} ({} segments, est {:.1}s)", task_id_str, final_status, intervals.len(), total_est);
     Ok(())
-}
-
-fn invalid_plan_defect(message: &str) -> Defect {
-    Defect {
-        code: "INVALID_AI_PLAN".to_string(),
-        blocking: true,
-        after_word_idx: None,
-        message: message.to_string(),
-        say_exactly: None,
-    }
 }
 
 fn truncate(s: &str, n: usize) -> String {
