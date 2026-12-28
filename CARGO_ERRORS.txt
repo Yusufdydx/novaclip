@@ -1,100 +1,53 @@
-
-warning: `novaclip-worker` (lib) generated 9 warnings (run `cargo fix --lib -p novaclip-worker` to apply 1 suggestion)
-    Checking novaclip-api v0.1.1 (/home/runner/work/novaclip/novaclip/backend/crates/api)
-warning: unused variable: `result`
-   --> crates/api/src/routes/tasks.rs:753:42
-    |
-753 |     fn header(&mut self, campaign: &str, result: &Value) {
-    |                                          ^^^^^^ help: if this is intentional, prefix it with an underscore: `_result`
-    |
-    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
-
-warning: unused variable: `state`
-    --> crates/api/src/routes/tasks.rs:1153:11
+error: expected `;`, found keyword `let`
+    --> crates/worker/src/pipeline/narrate_direct.rs:1295:18
      |
-1153 |     State(state): State<AppState>,
-     |           ^^^^^ help: if this is intentional, prefix it with an underscore: `_state`
+1295 |                 }
+     |                  ^ help: add `;` here
+1296 |                 let afade = format!("afade=t=in:st=0:d=0.03,afade=t=out:st={}:d=0.03", (dur - 0.03).max(0.0));
+     |                 --- unexpected token
 
-warning: unused variable: `provider`
-    --> crates/api/src/routes/tasks.rs:1641:9
-     |
-1641 |     let provider = req.llm_provider.unwrap_or_else(|| "gemini-3.1-flash-lite".into());
-     |         ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_provider`
-
-warning: multiple fields are never read
-  --> crates/api/src/config.rs:12:9
-   |
- 5 | pub struct Config {
-   |            ------ fields in this struct
-...
-12 |     pub deepgram_api_key: String,
-   |         ^^^^^^^^^^^^^^^^
-13 |     pub gemini_model: String,
-   |         ^^^^^^^^^^^^
-14 |     pub pexels_api_key: Option<String>,
-15 |     pub pixabay_api_key: Option<String>,
-   |         ^^^^^^^^^^^^^^^
-16 |     pub spaces_endpoint: Option<String>,
-   |         ^^^^^^^^^^^^^^^
-17 |     pub spaces_key: Option<String>,
-   |         ^^^^^^^^^^
-18 |     pub spaces_secret: Option<String>,
-   |         ^^^^^^^^^^^^^
-19 |     pub spaces_bucket: Option<String>,
-   |         ^^^^^^^^^^^^^
-20 |     pub spaces_public_url: Option<String>,
-   |         ^^^^^^^^^^^^^^^^^
-21 |     pub max_concurrent_jobs: usize,
-   |         ^^^^^^^^^^^^^^^^^^^
-22 |     pub job_timeout_seconds: u64,
-   |         ^^^^^^^^^^^^^^^^^^^
-   |
-   = note: `Config` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
-   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
-
-warning: field `auto_vertical_reframe` is never read
-   --> crates/api/src/routes/tasks.rs:298:5
+warning: unused import: `serde_json::Value`
+--
+error[E0308]: mismatched types
+   --> crates/worker/src/pipeline/narrate_direct.rs:947:67
     |
-274 | struct CreateTaskRequest {
-    |        ----------------- field in this struct
-...
-298 |     auto_vertical_reframe: Option<bool>,
-    |     ^^^^^^^^^^^^^^^^^^^^^
+947 | ...   emit_progress(db, task_id_str, 50 + (ii as i32 * 30 / intervals.len().max(1)), &format!("Finding source moment {} of {}…", ii...
+    |                                                             ^^^^^^^^^^^^^^^^^^^^^^ expected `i32`, found `usize`
 
-warning: field `filtered_words` is never read
-    --> crates/api/src/routes/tasks.rs:1324:5
+error[E0277]: cannot divide `i32` by `usize`
+   --> crates/worker/src/pipeline/narrate_direct.rs:947:65
+    |
+947 | ...   emit_progress(db, task_id_str, 50 + (ii as i32 * 30 / intervals.len().max(1)), &format!("Finding source moment {} of {}…", ii...
+    |                                                           ^ no implementation for `i32 / usize`
+    |
+    = help: the trait `Div<usize>` is not implemented for `i32`
+help: the following other types implement trait `Div<Rhs>`
+   --> /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/internal_macros.rs:22:8
+--
+error[E0308]: `?` operator has incompatible types
+    --> crates/worker/src/pipeline/narrate_direct.rs:1222:43
      |
-1314 | struct ApplySettingsRequest {
-     |        -------------------- field in this struct
-...
-1324 |     filtered_words: Option<Vec<String>>,
-     |     ^^^^^^^^^^^^^^
+1222 |     let edl: Value = serde_json::from_str(row.edl_json.clone().context("edl_json missing")?).context("invalid stored EDL")?;
+     |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `&str`, found `String`
+     |
+     = note: `?` operator cannot convert from `std::string::String` to `&str`
+help: consider borrowing here
+     |
+--
+error[E0308]: mismatched types
+    --> crates/worker/src/pipeline/narrate_direct.rs:1253:41
+     |
+1253 |         let pct = 10 + (i as i32 * 70 / segments.len().max(1));
+     |                                         ^^^^^^^^^^^^^^^^^^^^^ expected `i32`, found `usize`
 
-warning: struct `AiEditResponse` is never constructed
-  --> crates/api/src/routes/ai_edit.rs:47:8
-   |
-47 | struct AiEditResponse {
-   |        ^^^^^^^^^^^^^^
-
-warning: `novaclip-api` (bin "novaclip-api") generated 7 warnings (run `cargo fix --bin "novaclip-api" -p novaclip-api` to apply 3 suggestions)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 32.57s
-
-added 91 packages, and audited 92 packages in 3s
-
-13 packages are looking for funding
-  run `npm fund` for details
-
-7 vulnerabilities (2 moderate, 4 high, 1 critical)
-
-To address all issues, run:
-  npm audit fix
-
-Run `npm audit` for details.
-
-> novaclip-frontend@0.1.1 build
-> tsc -b && vite build
-
-src/components/Nav.tsx(66,20): error TS2339: Property 'narrate' does not exist on type '{ clipper: { background: string; color: string; glow: string; }; novaedit: { background: string; color: string; glow: string; }; studio: { background: string; color: string; glow: string; }; repurpose: { background: string; color: string; glow: string; }; youtube: { ...; }; }'.
-src/components/Nav.tsx(83,28): error TS18048: 'colors' is possibly 'undefined'.
-src/components/Nav.tsx(84,23): error TS18048: 'colors' is possibly 'undefined'.
-src/components/Nav.tsx(85,39): error TS18048: 'colors' is possibly 'undefined'.
+error[E0277]: cannot divide `i32` by `usize`
+    --> crates/worker/src/pipeline/narrate_direct.rs:1253:39
+     |
+1253 |         let pct = 10 + (i as i32 * 70 / segments.len().max(1));
+     |                                       ^ no implementation for `i32 / usize`
+     |
+     = help: the trait `Div<usize>` is not implemented for `i32`
+help: the following other types implement trait `Div<Rhs>`
+    --> /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/internal_macros.rs:22:8
+--
+error: could not compile `novaclip-worker` (lib) due to 6 previous errors; 1 warning emitted
