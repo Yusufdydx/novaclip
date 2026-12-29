@@ -743,7 +743,7 @@ async fn drive_find_or_create_folder(client: &reqwest::Client, token: &str, name
     if let Some(p) = parent { q.push_str(&format!(" and '{}' in parents", p)); }
     let resp = client.get("https://www.googleapis.com/drive/v3/files")
         .bearer_auth(token)
-        .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "5".to_string())])
+        .query(&[("q", &q), ("fields", &"files(id,name)".to_string()), ("pageSize", &"5".to_string())])
         .send().await.map_err(|e| e.to_string())?;
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     if let Some(id) = v["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()) {
@@ -884,7 +884,7 @@ async fn import_drive_tracking(
     let q = format!("'{}' in parents and trashed=false", folder);
     let resp = client.get("https://www.googleapis.com/drive/v3/files")
         .bearer_auth(&token)
-        .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "50".to_string())])
+        .query(&[("q", &q), ("fields", &"files(id,name)".to_string()), ("pageSize", &"50".to_string())])
         .send().await.map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
     let v: Value = resp.json().await.map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
     let files = v["files"].as_array().cloned().unwrap_or_default();
