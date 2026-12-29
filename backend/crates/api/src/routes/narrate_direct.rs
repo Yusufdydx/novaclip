@@ -548,25 +548,48 @@ async fn job_bundle(
                         extract(&cache, ss, se).await?;
                     } else {
                         // Compose the narration visual exactly as render does
-                        // (slices in order), uncropped + silent.
-                        let mut args: Vec<String> = vec!["-y".into()];
-                        let mut graph = String::new();
+                        // (slices in order), uncropped + silent — but sequentially:
+                        // extract each slice to a part (720p: this copy is only
+                        // Colab's tracking input; rects are normalized), then
+                        // concat-copy. A multi-input filter graph would run
+                        // several 4K AV1 decoders at once and OOM this VPS.
+                        let mut part_paths: Vec<std::path::PathBuf> = Vec::new();
+                        let mut compose_ok = true;
                         for (j, sl) in slices.iter().enumerate() {
                             let ss = sl["source_start"].as_f64().unwrap_or(0.0);
                             let se = sl["source_end"].as_f64().unwrap_or(ss);
-                            // -t must precede -i to limit each input; after -i it
-                            // would be a single output limit and ffmpeg would
-                            // decode every input to EOF.
-                            args.extend(["-ss".into(), format!("{:.3}", ss), "-t".into(), format!("{:.3}", (se - ss).max(0.1)), "-i".into(), source_path.clone()]);
-                            graph.push_str(&format!("[{}:v]", j));
+                            let part = temp_dir.join(format!("colab-direct-{}-narr{}-part{}.mp4", short, narr_ord, j));
+                            let status = tokio::process::Command::new("ffmpeg")
+                                .args(["-y", "-ss", &format!("{:.3}", ss), "-t", &format!("{:.3}", (se - ss).max(0.1)), "-i", &source_path,
+                                       "-vf", "scale=-2:720:flags=lanczos", "-an",
+                                       "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                                       part.to_str().unwrap_or_default()])
+                                .status().await;
+                            match status {
+                                Ok(s) if s.success() => part_paths.push(part),
+                                _ => { compose_ok = false; break; }
+                            }
                         }
-                        graph.push_str(&format!("concat=n={}:v=1:a=0,format=yuv420p[v]", slices.len()));
-                        args.extend(["-filter_complex".into(), graph, "-map".into(), "[v]".into(), "-an".into(),
-                                     "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(), "-pix_fmt".into(), "yuv420p".into(),
-                                     cache.to_str().unwrap_or_default().to_string()]);
-                        let status = tokio::process::Command::new("ffmpeg").args(&args).status().await
-                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Narration visual compose failed: {}", e)}))))?;
-                        if !status.success() {
+                        if compose_ok {
+                            let list_path = temp_dir.join(format!("colab-direct-{}-narr{}-list.txt", short, narr_ord));
+                            let mut list = String::new();
+                            for p in &part_paths {
+                                list.push_str(&format!("file '{}'\n", p.to_str().unwrap_or_default().replace('\'', "'\\''")));
+                            }
+                            tokio::fs::write(&list_path, &list).await.ok();
+                            let tmp_out = temp_dir.join(format!("colab-direct-{}-narr{}.tmp.mp4", short, narr_ord));
+                            let status = tokio::process::Command::new("ffmpeg")
+                                .args(["-y", "-f", "concat", "-safe", "0", "-i", list_path.to_str().unwrap_or_default(),
+                                       "-c", "copy", tmp_out.to_str().unwrap_or_default()])
+                                .status().await;
+                            for p in &part_paths { tokio::fs::remove_file(p).await.ok(); }
+                            tokio::fs::remove_file(&list_path).await.ok();
+                            match status {
+                                Ok(s) if s.success() => { tokio::fs::rename(&tmp_out, &cache).await.ok(); }
+                                _ => { tokio::fs::remove_file(&tmp_out).await.ok(); compose_ok = false; }
+                            }
+                        }
+                        if !compose_ok {
                             return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Narration visual compose failed"}))));
                         }
                     }
@@ -582,7 +605,10 @@ async fn job_bundle(
                     "label": format!("direct-narration-{}", narr_ord),
                     "file": fname,
                     "duration_sec": total_dur,
-                    "width": src_w, "height": src_h,
+                    // Composed bundle copies are scaled to 720p (see compose above);
+                    // tracked rects are normalized so only the notebook needs this.
+                    "width": if src_h > 0 { ((src_w as f64 * 720.0 / src_h as f64 / 2.0).round() * 2.0) as u32 } else { src_w },
+                    "height": if src_h > 0 { 720 } else { src_h },
                     "slices": slices,
                 }));
                 files.push((manifest_segments.last().unwrap()["file"].as_str().unwrap().to_string(), bytes));
