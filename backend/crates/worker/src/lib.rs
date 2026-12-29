@@ -394,7 +394,8 @@ async fn process_standard_task(
                 format!("video-{}", &task_id_str[..8])
             }
         } else {
-            crate::pipeline::clip::slugify_title(&effective_title)
+            // Real-title slug + source video ID (dedupes same-title uploads).
+            crate::pipeline::clip::slugify_title_with_id(&effective_title, extract_video_id(&cfg.url).as_deref())
         }
     };
 

@@ -29,6 +29,26 @@ pub fn slugify_title(title: &str) -> String {
     if slug.len() < 2 { "video".to_string() } else { slug }
 }
 
+/// Slug with the source video ID appended (e.g. `me-at-the-zoo-jNQXAC9IVRw`):
+/// two different videos can share a title slug, and the same video rendered
+/// twice should land on the same recognizable name. Total slug stays ≤60
+/// chars (base truncated), mirroring `slugify_title`'s cap. Invalid IDs
+/// (anything but `[A-Za-z0-9_-]`) and an ID already present are ignored.
+pub fn slugify_title_with_id(title: &str, video_id: Option<&str>) -> String {
+    let base = slugify_title(title);
+    let Some(vid) = video_id.filter(|v| {
+        !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    }) else {
+        return base;
+    };
+    if base.ends_with(&format!("-{}", vid.to_ascii_lowercase())) {
+        return base;
+    }
+    let keep = 60usize.saturating_sub(vid.len() + 1).max(2);
+    let base = base[..keep.min(base.len())].trim_end_matches('-');
+    format!("{}-{}", base, vid)
+}
+
 /// Horizontal crop offset expression for a crop width against input width `iw`.
 fn crop_x(position: &str, crop_w: u32) -> String {
     match position {
@@ -403,6 +423,17 @@ mod tests {
         assert!((x_frac_at(&kf, 99.0) - 1.0).abs() < 1e-9);
         assert!((x_frac_at(&[], 3.0) - 0.5).abs() < 1e-9);
         assert!(build_crop_filter_frac("9:16", 0.25).contains("crop=1080:1920:(iw-1080)*0.2500:0"));
+    }
+
+    #[test]
+    fn slug_with_id_appends_and_caps() {
+        assert_eq!(slugify_title_with_id("Me at the zoo", Some("jNQXAC9IVRw")), "me-at-the-zoo-jNQXAC9IVRw");
+        assert_eq!(slugify_title_with_id("Me at the zoo", None), "me-at-the-zoo");
+        assert_eq!(slugify_title_with_id("Me at the zoo", Some("bad id!")), "me-at-the-zoo");
+        assert_eq!(slugify_title_with_id("me-at-the-zoo-jNQXAC9IVRw", Some("jNQXAC9IVRw")), "me-at-the-zoo-jnqxac9ivrw");
+        let long = slugify_title_with_id("He went from selling SIM cards to Making Millions Monthly", Some("RuU6Y7SS3B0"));
+        assert_eq!(long, "he-went-from-selling-sim-cards-to-making-million-RuU6Y7SS3B0");
+        assert!(long.len() <= 60);
     }
 
     #[test]

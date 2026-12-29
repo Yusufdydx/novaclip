@@ -477,6 +477,27 @@ async fn create_task(
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
     })?;
 
+    // Name the task from the real YouTube title right after submit
+    // (background yt-dlp fetch; worker also re-checks before naming files).
+    if source_title == url && (url.starts_with("http://") || url.starts_with("https://")) {
+        let db = state.db.clone();
+        let tid = task_id.to_string();
+        let placeholder = url.clone();
+        let src = url.clone();
+        tokio::spawn(async move {
+            if let Some(t) = novaclip_worker::pipeline::download::fetch_video_title(&src).await {
+                let _ = sqlx::query(
+                    "UPDATE tasks SET source_title = ? WHERE id = ? AND source_title = ?",
+                )
+                .bind(&t)
+                .bind(&tid)
+                .bind(&placeholder)
+                .execute(&db)
+                .await;
+            }
+        });
+    }
+
     // Push to in-process job queue (replaces Redis LPUSH)
     state.job_tx.send(task_id).await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;

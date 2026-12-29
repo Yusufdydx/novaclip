@@ -176,6 +176,28 @@ async fn create_job(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
 
+    // Name the task from the real YouTube title right after submit (non-blocking:
+    // yt-dlp metadata fetch in the background, only while source_title is still
+    // the raw URL placeholder). The worker re-checks before deriving filenames.
+    {
+        let db = state.db.clone();
+        let tid = id_str.clone();
+        let placeholder = url.clone();
+        let src = url.clone();
+        tokio::spawn(async move {
+            if let Some(t) = novaclip_worker::pipeline::download::fetch_video_title(&src).await {
+                let _ = sqlx::query(
+                    "UPDATE tasks SET source_title = ? WHERE id = ? AND source_title = ?",
+                )
+                .bind(&t)
+                .bind(&tid)
+                .bind(&placeholder)
+                .execute(&db)
+                .await;
+            }
+        });
+    }
+
     match state.job_tx.send(task_id).await {
         Ok(()) => Ok(Json(json!({"task_id": id_str, "message": "Direct narration job created and queued"}))),
         Err(_) => Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"})))),

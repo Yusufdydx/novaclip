@@ -14,10 +14,10 @@ use tracing::{info, warn};
 use novaclip_db::DbPool;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{build_crop_filter, parse_track_entries, render_keyframed_video, render_tracked_video, resolve_crop_position, slugify_title};
+use crate::pipeline::clip::{build_crop_filter, parse_track_entries, render_keyframed_video, render_tracked_video, resolve_crop_position, slugify_title_with_id};
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{
-    download_youtube, extract_audio, get_video_duration, resolve_upload_path,
+    download_youtube, extract_audio, extract_video_id, fetch_video_title, get_video_duration, resolve_upload_path,
 };
 use crate::pipeline::transcribe::{transcribe_with_deepgram_ex, DeepgramUtterance, DeepgramWord};
 use crate::{check_cancelled, emit_progress, PipelineConfig};
@@ -868,12 +868,45 @@ async fn set_statuses(db: &DbPool, task_id: &str, status: &str, message: &str) {
 /// Entry point dispatched from worker lib.rs for source_type="narrate-direct".
 /// Owns its status transitions (early-return branch): plan stage ends in
 /// needs_rerecord / needs_review / ready; render stage ends completed.
+/// Real YouTube title for naming: `cfg.source_title` as stored, unless it is
+/// still the raw URL placeholder from submit time — then fetch via yt-dlp
+/// (the API also spawns this fetch at submit so the task is named within
+/// seconds; this is the guarantee before any filename is derived) and
+/// persist it so History/task lists show the real title immediately.
+async fn resolve_source_title(db: &DbPool, cfg: &PipelineConfig, task_id_str: &str) -> String {
+    let stored = cfg.source_title.trim();
+    let placeholder = stored.is_empty()
+        || stored.starts_with("http://")
+        || stored.starts_with("https://")
+        || stored.starts_with("upload://");
+    if !placeholder {
+        return stored.to_string();
+    }
+    match fetch_video_title(&cfg.url).await {
+        Some(t) => {
+            let _ = sqlx::query(
+                "UPDATE tasks SET source_title = ? WHERE id = ?",
+            )
+            .bind(&t)
+            .bind(task_id_str)
+            .execute(db)
+            .await;
+            info!("Task {} named from yt-dlp title: {}", task_id_str, t);
+            t
+        }
+        None => stored.to_string(),
+    }
+}
+
 pub async fn process_narrate_direct_task(
     db: &DbPool,
     cfg: &PipelineConfig,
     output_dir: &Path,
     task_id_str: &str,
 ) -> Result<()> {
+    // Name the task from the real YouTube title as early as processing
+    // starts (submit-time spawn usually beat us to it — then this is a no-op).
+    let _ = resolve_source_title(db, cfg, task_id_str).await;
     let row = load_plan_row(db, task_id_str).await?;
     if row.side_status.as_deref() == Some("render") {
         render_direct(db, cfg, output_dir, task_id_str, &row).await
@@ -1641,7 +1674,13 @@ async fn render_direct(
     check_disk(output_dir, needed, "render")?;
 
     let (out_w, out_h) = output_dimensions(&cfg.aspect_ratio);
-    let slug = slugify_title(if cfg.source_title.trim().is_empty() { "narrated-direct" } else { &cfg.source_title });
+    // Output filename slug: real YouTube title + video ID (dedupes same-title
+    // videos and makes re-renders of one video land on the same name).
+    let title = resolve_source_title(db, cfg, task_id_str).await;
+    let slug = slugify_title_with_id(
+        if title.trim().is_empty() { "narrated-direct" } else { &title },
+        extract_video_id(&cfg.url).as_deref(),
+    );
     let mut seg_files: Vec<PathBuf> = Vec::new();
 
     for (i, seg) in segments.iter().enumerate() {
