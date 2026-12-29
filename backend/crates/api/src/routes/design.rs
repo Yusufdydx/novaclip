@@ -32,11 +32,14 @@ pub fn design_router() -> Router<AppState> {
         .route("/design/jobs/{id}/plan-chat", post(plan_chat))
         .route("/design/jobs/{id}/stills", post(render_stills))
         .route("/design/jobs/{id}/render", post(start_render))
+        .route("/design/dispatch/{id}/spec", get(dispatch_spec))
+        .route("/design/dispatch/{id}/source", get(dispatch_source))
+        .route("/design/dispatch/{id}/output", post(dispatch_output))
         .route("/design/{id}/file/{filename}", get(serve_design_file))
         .route("/design/sources", get(list_sources))
 }
 
-const JOB_COLUMNS: &str = "id, source_mode, source_task_id, source_clip_id, source_url, source_file, brief, caption_style, quality, status, spec_json, stills_json, render_id, output_file, error, created_at, updated_at, spec_source, plan_chat_json";
+const JOB_COLUMNS: &str = "id, source_mode, source_task_id, source_clip_id, source_url, source_file, brief, caption_style, quality, status, spec_json, stills_json, render_id, output_file, error, created_at, updated_at, spec_source, plan_chat_json, render_mode, gh_run_id, gh_run_url";
 
 fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let parse = |col: &str| -> Value {
@@ -67,6 +70,9 @@ fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "updated_at": row.get::<String, _>("updated_at"),
         "spec_source": row.get::<Option<String>, _>("spec_source"),
         "plan_chat": parse("plan_chat_json"),
+        "render_mode": row.get::<Option<String>, _>("render_mode"),
+        "gh_run_id": row.get::<Option<String>, _>("gh_run_id"),
+        "gh_run_url": row.get::<Option<String>, _>("gh_run_url"),
     })
 }
 
@@ -278,7 +284,15 @@ async fn get_job(
     let render_id = row.get::<Option<String>, _>("render_id");
     let mut entry: Option<Value> = None;
     if status == "rendering" {
-        if let Some(rid) = render_id {
+        let render_mode = row.get::<Option<String>, _>("render_mode");
+        if render_mode.as_deref() == Some("github") {
+            entry = poll_github_render(
+                &state,
+                &id,
+                row.get::<Option<String>, _>("gh_run_id"),
+                &row.get::<String, _>("updated_at"),
+            ).await;
+        } else if let Some(rid) = render_id {
             if !rid.trim().is_empty() {
                 entry = poll_render(&state, &id, &rid).await;
             }
@@ -1198,6 +1212,9 @@ async fn start_render(
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Generate a spec first"))?;
     let spec: Value = serde_json::from_str(&spec_str).unwrap_or(Value::Null);
     let source_file = row.get::<Option<String>, _>("source_file");
+    if state.config.design_render_mode.eq_ignore_ascii_case("github") {
+        return start_render_github(&state, &id, &source_file).await;
+    }
     let source_rel = match &source_file {
         Some(sf) => Some(stage_design_source(&state, sf).await?),
         None => None,
@@ -1232,6 +1249,328 @@ async fn start_render(
         .execute(&state.db).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(fetch_job(&state, &id).await?))
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Actions render dispatch (DESIGN_RENDER_MODE=github)
+//
+// Full-video renders run on GitHub-hosted runners (16GB RAM) instead of the
+// 2GB VPS. The runner authenticates to the dispatch endpoints below with a
+// short-lived GitHub OIDC JWT (repo public => no shared secrets in inputs).
+// The first authenticated request binds the job to the workflow run_id from
+// the token claims; later requests must present the same run_id.
+
+#[derive(serde::Deserialize)]
+struct GhOidcClaims {
+    iss: String,
+    #[allow(dead_code)]
+    aud: Value,
+    #[allow(dead_code)]
+    exp: i64,
+    repository: String,
+    run_id: Value,
+}
+
+const GH_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
+const GH_OIDC_AUDIENCE: &str = "novaclip-design";
+
+async fn verify_dispatch_oidc(
+    state: &AppState,
+    headers: &HeaderMap,
+    job_id: &str,
+) -> Result<String, ApiErr> {
+    let unauthorized = |msg: &str| err(StatusCode::UNAUTHORIZED, msg.to_string());
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| unauthorized("missing bearer token"))?
+        .to_string();
+    let header = jsonwebtoken::decode_header(&token).map_err(|_| unauthorized("bad token"))?;
+    let kid = header.kid.ok_or_else(|| unauthorized("token has no kid"))?;
+
+    // Fetch GitHub's JWKS and pick the signing key by kid.
+    let jwks: Value = reqwest::Client::new()
+        .get(format!("{}/.well-known/jwks.json", GH_OIDC_ISSUER))
+        .timeout(std::time::Duration::from_secs(15))
+        .send().await
+        .map_err(|_| unauthorized("failed to fetch OIDC keys"))?
+        .json().await
+        .map_err(|_| unauthorized("bad OIDC keys response"))?;
+    let jwk_value = jwks.get("keys").and_then(|k| k.as_array())
+        .and_then(|keys| keys.iter().find(|k| {
+            k.get("kid").and_then(|v| v.as_str()) == Some(kid.as_str())
+        }))
+        .ok_or_else(|| unauthorized("unknown signing key"))?
+        .clone();
+    let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_value(jwk_value)
+        .map_err(|_| unauthorized("bad signing key"))?;
+    let key = jsonwebtoken::DecodingKey::from_jwk(&jwk)
+        .map_err(|_| unauthorized("bad signing key"))?;
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.validate_exp = true;
+    validation.validate_aud = true;
+    validation.set_audience(&[GH_OIDC_AUDIENCE]);
+    let data = jsonwebtoken::decode::<GhOidcClaims>(&token, &key, &validation)
+        .map_err(|_| unauthorized("token verification failed"))?;
+    let claims = data.claims;
+    if claims.iss != GH_OIDC_ISSUER {
+        return Err(unauthorized("wrong issuer"));
+    }
+    if claims.repository != state.config.github_repo {
+        return Err(unauthorized("wrong repository"));
+    }
+    let run_id = match &claims.run_id {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return Err(unauthorized("token has no run_id")),
+    };
+
+    let row = fetch_row(state, job_id).await?;
+    if row.get::<Option<String>, _>("render_mode").as_deref() != Some("github") {
+        return Err(err(StatusCode::NOT_FOUND, "no GitHub dispatch for this job"));
+    }
+    if row.get::<String, _>("status") != "rendering" {
+        return Err(err(StatusCode::CONFLICT, "job is not rendering"));
+    }
+    match row.get::<Option<String>, _>("gh_run_id") {
+        Some(existing) if existing != run_id => {
+            return Err(err(StatusCode::FORBIDDEN, "run_id mismatch for this job"));
+        }
+        Some(_) => {}
+        None => {
+            let url = format!(
+                "https://github.com/{}/actions/runs/{}",
+                state.config.github_repo, run_id
+            );
+            sqlx::query("UPDATE design_jobs SET gh_run_id = ?, gh_run_url = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(&run_id).bind(&url).bind(job_id)
+                .execute(&state.db).await.ok();
+        }
+    }
+    Ok(run_id)
+}
+
+fn sanitize_job_id(id: &str) -> String {
+    id.chars().filter(|c| c.is_alphanumeric() || *c == '-').collect()
+}
+
+async fn dispatch_spec(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiErr> {
+    verify_dispatch_oidc(&state, &headers, &id).await?;
+    let row = fetch_row(&state, &id).await?;
+    let spec_str = row.get::<Option<String>, _>("spec_json")
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no spec for job"))?;
+    let spec: Value = serde_json::from_str(&spec_str)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(spec))
+}
+
+async fn dispatch_source(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, ApiErr> {
+    verify_dispatch_oidc(&state, &headers, &id).await?;
+    let row = fetch_row(&state, &id).await?;
+    let source_file = row.get::<Option<String>, _>("source_file")
+        .ok_or_else(|| err(StatusCode::CONFLICT, "job has no source file"))?;
+    if !StdPath::new(&source_file).exists() {
+        return Err(err(StatusCode::NOT_FOUND, "source file missing on VPS"));
+    }
+    let basename = StdPath::new(&source_file)
+        .file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source.mp4".to_string())
+        .replace('"', "");
+    let file = tokio::fs::File::open(&source_file).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let disp = HeaderValue::try_from(format!("attachment; filename=\"{}\"", basename))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(axum::http::header::CONTENT_DISPOSITION, disp)
+        .body(body)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
+}
+
+async fn dispatch_output(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Result<Json<Value>, ApiErr> {
+    use futures::StreamExt as _;
+    use tokio::io::AsyncWriteExt as _;
+    verify_dispatch_oidc(&state, &headers, &id).await?;
+    let safe = sanitize_job_id(&id);
+    let renders_dir = StdPath::new(&state.config.design_data_dir).join("outputs").join("renders");
+    tokio::fs::create_dir_all(&renders_dir).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tmp_path = renders_dir.join(format!("{}.mp4.tmp", safe));
+    let final_path = renders_dir.join(format!("{}.mp4", safe));
+    let mut file = tokio::fs::File::create(&tmp_path).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut stream = body.into_data_stream();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                tokio::fs::remove_file(&tmp_path).await.ok();
+                return Err(err(StatusCode::BAD_REQUEST, format!("upload aborted: {}", e)));
+            }
+        };
+        total += chunk.len() as u64;
+        file.write_all(&chunk).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    file.flush().await.ok();
+    drop(file);
+    if total == 0 {
+        tokio::fs::remove_file(&tmp_path).await.ok();
+        return Err(err(StatusCode::BAD_REQUEST, "empty upload"));
+    }
+    tokio::fs::rename(&tmp_path, &final_path).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sqlx::query("UPDATE design_jobs SET status = 'done', error = NULL, output_file = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(format!("{}.mp4", safe)).bind(&id)
+        .execute(&state.db).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({"ok": true, "bytes": total})))
+}
+
+async fn start_render_github(
+    state: &AppState,
+    id: &str,
+    source_file: &Option<String>,
+) -> Result<Json<Value>, ApiErr> {
+    if state.config.github_dispatch_token.is_empty() {
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            "GitHub render mode is on but GITHUB_DISPATCH_TOKEN is not configured on the VPS",
+        ));
+    }
+    if let Some(sf) = source_file {
+        if !StdPath::new(sf).exists() {
+            return Err(err(StatusCode::NOT_FOUND, format!("source file not found: {}", sf)));
+        }
+    }
+    let repo = &state.config.github_repo;
+    let api_base = state.config.design_github_api_base.trim_end_matches('/');
+    let url = format!(
+        "https://api.github.com/repos/{}/actions/workflows/render-design.yml/dispatches",
+        repo
+    );
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(&state.config.github_dispatch_token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .json(json!({
+            "ref": "main",
+            "inputs": {"job_id": id, "api_base": api_base, "ref": "diet"},
+        }))
+        .timeout(std::time::Duration::from_secs(60))
+        .send().await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("GitHub dispatch request failed: {}", e)))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let text: String = text.chars().take(300).collect();
+        tracing::warn!("GitHub workflow dispatch failed ({}): {}", status, text);
+        return Err(err(StatusCode::BAD_GATEWAY, format!("GitHub dispatch failed ({}): {}", status, text)));
+    }
+    // gh_run_id is bound later from the runner's OIDC claims (the dispatch
+    // API returns no run id); poll_github_render reports "queued" until then.
+    sqlx::query("UPDATE design_jobs SET render_id = ?, render_mode = 'github', gh_run_id = NULL, gh_run_url = NULL, output_file = ?, status = 'rendering', error = NULL, updated_at = datetime('now') WHERE id = ?")
+        .bind(Uuid::new_v4().to_string())
+        .bind(format!("{}.mp4", sanitize_job_id(id)))
+        .bind(id)
+        .execute(&state.db).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(fetch_job(state, id).await?))
+}
+
+async fn poll_github_render(
+    state: &AppState,
+    id: &str,
+    gh_run_id: Option<String>,
+    updated_at: &str,
+) -> Option<Value> {
+    let run_id = match gh_run_id {
+        Some(r) if !r.trim().is_empty() => r,
+        _ => return Some(json!({"pct": 0, "stage": "Queued on GitHub…"})),
+    };
+    if state.config.github_dispatch_token.is_empty() {
+        return Some(json!({"pct": 0, "stage": "Rendering on GitHub…"}));
+    }
+    let repo = &state.config.github_repo;
+    let final_url = format!("https://github.com/{}/actions/runs/{}", repo, run_id);
+    let client = reqwest::Client::new();
+    let get_json = |url: String| {
+        let client = client.clone();
+        let token = state.config.github_dispatch_token.clone();
+        async move {
+            client.get(&url)
+                .bearer_auth(&token)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .timeout(std::time::Duration::from_secs(30))
+                .send().await.ok()?.json::<Value>().await.ok()
+        }
+    };
+    let run = get_json(format!(
+        "https://api.github.com/repos/{}/actions/runs/{}",
+        repo, run_id
+    )).await?;
+    let run_status = run.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if run_status == "completed" {
+        let conclusion = run.get("conclusion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if conclusion == "success" {
+            // Ingest normally flips the job to done before the run ends; if
+            // it is still rendering long after completion, the upload failed.
+            let stale = chrono::NaiveDateTime::parse_from_str(updated_at, "%Y-%m-%d %H:%M:%S")
+                .map(|t| chrono::Utc::now().naive_utc().signed_duration_since(t).num_minutes() > 10)
+                .unwrap_or(false);
+            if stale {
+                sqlx::query("UPDATE design_jobs SET status = 'error', error = ?, updated_at = datetime('now') WHERE id = ?")
+                    .bind(format!("GitHub render finished without delivering output: {}", final_url))
+                    .bind(id).execute(&state.db).await.ok();
+                return None;
+            }
+            return Some(json!({"pct": 0, "stage": "Finishing upload from GitHub…"}));
+        }
+        let msg = format!("GitHub render run failed ({}): {}", conclusion, final_url);
+        sqlx::query("UPDATE design_jobs SET status = 'error', error = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(&msg).bind(id).execute(&state.db).await.ok();
+        return None;
+    }
+    if run_status == "in_progress" {
+        // Best-effort current step name for the progress label.
+        let mut stage = "Rendering on GitHub…".to_string();
+        if let Some(jobs) = get_json(format!(
+            "https://api.github.com/repos/{}/actions/runs/{}/jobs?per_page=10",
+            repo, run_id
+        )).await {
+            if let Some(steps) = jobs.get("jobs").and_then(|j| j.as_array()).and_then(|a| a.first())
+                .and_then(|j| j.get("steps")).and_then(|s| s.as_array())
+            {
+                if let Some(step) = steps.iter().find(|s| s.get("status").and_then(|v| v.as_str()) == Some("in_progress"))
+                    .and_then(|s| s.get("name")).and_then(|v| v.as_str())
+                {
+                    stage = format!("GitHub: {}", step);
+                }
+            }
+        }
+        return Some(json!({"pct": 0, "stage": stage}));
+    }
+    Some(json!({"pct": 0, "stage": "Queued on GitHub…"}))
 }
 
 fn entry_error(v: &Value) -> Option<String> {

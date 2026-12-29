@@ -28,6 +28,12 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:-https://456.licofy.com}
       DESIGN_API_URL: http://design:8080
       DESIGN_DATA_DIR: /app/design-data
+      # Design full renders: "local" (in-container) or "github" (GitHub
+      # Actions runners; stills stay local). PAT only needed for github mode.
+      DESIGN_RENDER_MODE: ${DESIGN_RENDER_MODE:-local}
+      GITHUB_DISPATCH_TOKEN: ${GITHUB_DISPATCH_TOKEN:-}
+      GITHUB_REPO: ${GITHUB_REPO:-Yusufdydx/novaclip}
+      DESIGN_GITHUB_API_BASE: ${DESIGN_GITHUB_API_BASE:-https://456.licofy.com}
       PORT: 8000
     volumes:
       - sqlite_data:/app/data

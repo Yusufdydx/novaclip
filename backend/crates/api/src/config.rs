@@ -22,6 +22,14 @@ pub struct Config {
     pub job_timeout_seconds: u64,
     pub design_api_url: String,
     pub design_data_dir: String,
+    /// "local" (design service renders in-container) or "github"
+    /// (full-video renders dispatched to GitHub Actions; stills stay local).
+    pub design_render_mode: String,
+    /// Fine-grained PAT for workflow_dispatch + run polling. Empty = unset.
+    pub github_dispatch_token: String,
+    pub github_repo: String,
+    /// Public base URL the GitHub runner uses to reach dispatch endpoints.
+    pub design_github_api_base: String,
 }
 
 impl Config {
@@ -63,6 +71,14 @@ impl Config {
                 .unwrap_or_else(|_| "http://design:8080".into()),
             design_data_dir: env::var("DESIGN_DATA_DIR")
                 .unwrap_or_else(|_| "/app/design-data".into()),
+            design_render_mode: env::var("DESIGN_RENDER_MODE")
+                .unwrap_or_else(|_| "local".into()),
+            github_dispatch_token: env::var("GITHUB_DISPATCH_TOKEN")
+                .unwrap_or_default(),
+            github_repo: env::var("GITHUB_REPO")
+                .unwrap_or_else(|_| "Yusufdydx/novaclip".into()),
+            design_github_api_base: env::var("DESIGN_GITHUB_API_BASE")
+                .unwrap_or_else(|_| "https://456.licofy.com".into()),
         })
     }
 }
