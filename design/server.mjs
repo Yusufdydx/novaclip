@@ -90,10 +90,21 @@ async function resolveSource(props, sourceFileRel) {
   await fs.mkdir(destDir, {recursive: true});
   const dest = path.join(destDir, base);
   if (path.resolve(found) !== path.resolve(dest)) {
-    try {
-      await fs.symlink(found, dest);
-    } catch {
-      await fs.copyFile(found, dest);
+    // Stage only if missing/broken. A file added to public/inputs AFTER
+    // the cached bundle was built is absent from the bundle snapshot
+    // (Remotion serves staticFile from the bundle temp dir and 404s),
+    // so staging a new file must invalidate the bundle cache to force
+    // a re-bundle that includes it.
+    let destOk = false;
+    try { await fs.access(dest); destOk = true; } catch {}
+    if (!destOk) {
+      await fs.rm(dest, {force: true});
+      try {
+        await fs.symlink(found, dest);
+      } catch {
+        await fs.copyFile(found, dest);
+      }
+      bundlePromise = null;
     }
   }
   return `inputs/${base}`;
