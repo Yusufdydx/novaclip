@@ -1,7 +1,7 @@
 use axum::{
     extract::{Path, State},
     http::{HeaderValue, StatusCode},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -25,7 +25,7 @@ fn err_msg(e: &ApiErr) -> String {
 pub fn design_router() -> Router<AppState> {
     Router::new()
         .route("/design/jobs", post(create_job).get(list_jobs))
-        .route("/design/jobs/{id}", get(get_job))
+        .route("/design/jobs/{id}", get(get_job).delete(delete_job))
         .route("/design/jobs/{id}/spec", post(generate_spec))
         .route("/design/jobs/{id}/stills", post(render_stills))
         .route("/design/jobs/{id}/render", post(start_render))
@@ -194,26 +194,32 @@ async fn list_jobs(State(state): State<AppState>) -> Result<Json<Value>, ApiErr>
     Ok(Json(json!(rows.iter().map(row_to_json).collect::<Vec<Value>>())))
 }
 
-async fn poll_render(state: &AppState, id: &str, render_id: &str) -> Result<(), ApiErr> {
+/// Poll the design service for one render. Returns the raw entry
+/// ({pct, stage, done, error}) so get_job can forward real progress to the
+/// UI, and folds terminal states back into design_jobs.status.
+/// The design service reports completion via `stage: "done"` / `done: true`
+/// (there is no `status` field on its entries), so check those too.
+async fn poll_render(state: &AppState, id: &str, render_id: &str) -> Option<Value> {
     let url = format!("{}/render/{}", state.config.design_api_url.trim_end_matches('/'), render_id);
     let resp = reqwest::Client::new().get(&url)
         .timeout(std::time::Duration::from_secs(30))
-        .send().await;
-    let Ok(resp) = resp else { return Ok(()) };
-    let text = match resp.text().await { Ok(t) => t, Err(_) => return Ok(()) };
-    let v: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(_) => return Ok(()) };
+        .send().await.ok()?;
+    let text = resp.text().await.ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
     let entry = v.get("entry").filter(|e| e.is_object()).unwrap_or(&v).clone();
     let status = entry.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let stage = entry.get("stage").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let done = entry.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
     let entry_error = entry.get("error").and_then(|e| e.as_str()).map(|s| s.to_string());
-    if matches!(status.as_str(), "done" | "complete" | "completed") {
-        sqlx::query("UPDATE design_jobs SET status = 'done', error = NULL, updated_at = datetime('now') WHERE id = ?")
-            .bind(id).execute(&state.db).await.ok();
-    } else if status == "error" || status == "failed" || entry_error.is_some() {
+    if entry_error.is_some() || status == "error" || status == "failed" || stage == "error" {
         sqlx::query("UPDATE design_jobs SET status = 'error', error = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(entry_error.unwrap_or_else(|| "Render failed".to_string()))
             .bind(id).execute(&state.db).await.ok();
+    } else if done || stage == "done" || matches!(status.as_str(), "done" | "complete" | "completed") {
+        sqlx::query("UPDATE design_jobs SET status = 'done', error = NULL, updated_at = datetime('now') WHERE id = ?")
+            .bind(id).execute(&state.db).await.ok();
     }
-    Ok(())
+    Some(entry)
 }
 
 async fn get_job(
@@ -223,14 +229,74 @@ async fn get_job(
     let row = fetch_row(&state, &id).await?;
     let status = row.get::<String, _>("status");
     let render_id = row.get::<Option<String>, _>("render_id");
+    let mut entry: Option<Value> = None;
     if status == "rendering" {
         if let Some(rid) = render_id {
             if !rid.trim().is_empty() {
-                poll_render(&state, &id, &rid).await.ok();
+                entry = poll_render(&state, &id, &rid).await;
             }
         }
     }
-    Ok(Json(fetch_job(&state, &id).await?))
+    let mut job = fetch_job(&state, &id).await?;
+    // Forward real render progress (design service: pct 0..1, stage) under the
+    // names the Design page already reads: progress / progress_message.
+    if let Some(entry) = entry {
+        if job.get("status").and_then(|s| s.as_str()) == Some("rendering") {
+            if let Some(obj) = job.as_object_mut() {
+                obj.insert("progress".to_string(), entry.get("pct").cloned().unwrap_or(json!(0)));
+                obj.insert("progress_message".to_string(), entry.get("stage").cloned().unwrap_or(json!("Rendering…")));
+            }
+        }
+    }
+    Ok(Json(job))
+}
+
+/// Delete a design job: removes its stills + rendered MP4 from the shared
+/// design-data volume and deletes the design_jobs row. Refused while a
+/// render is in flight (the design service has no cancel; let it finish).
+async fn delete_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiErr> {
+    let row = fetch_row(&state, &id).await?;
+    let status = row.get::<String, _>("status");
+    if status == "rendering" {
+        return Err(err(StatusCode::CONFLICT, "Render in progress — wait for it to finish, then delete"));
+    }
+    let base = StdPath::new(&state.config.design_data_dir).join("outputs");
+    let mut names: Vec<String> = Vec::new();
+    if let Some(output_file) = row.get::<Option<String>, _>("output_file") {
+        if let Some(name) = StdPath::new(&output_file).file_name().map(|n| n.to_string_lossy().to_string()) {
+            names.push(name);
+        }
+    }
+    if let Some(stills) = row.get::<Option<String>, _>("stills_json") {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&stills) {
+            for item in &items {
+                let candidate = item.as_str()
+                    .or_else(|| item.get("file").and_then(|f| f.as_str()))
+                    .or_else(|| item.get("filename").and_then(|f| f.as_str()));
+                if let Some(c) = candidate {
+                    if let Some(name) = StdPath::new(c).file_name().map(|n| n.to_string_lossy().to_string()) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
+    let mut removed: Vec<String> = Vec::new();
+    for name in names {
+        for dir in ["stills", "renders"] {
+            let path = base.join(dir).join(&name);
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                removed.push(name.clone());
+            }
+        }
+    }
+    sqlx::query("DELETE FROM design_jobs WHERE id = ?")
+        .bind(&id).execute(&state.db).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({"deleted": true, "id": id, "removed_files": removed})))
 }
 
 // Adapted from routes/narrate.rs gemini_json.

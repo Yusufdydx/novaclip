@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
-import { Clapperboard, Sparkles, Image as ImageIcon, Check, Download, Link2, RefreshCw } from "lucide-react";
+import { Clapperboard, Sparkles, Image as ImageIcon, Check, Download, Link2, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { API_BASE } from "../lib/api";
 import ElapsedTimer from "../components/ElapsedTimer";
@@ -252,6 +252,19 @@ export default function Design() {
     try { await refreshJob(id); } catch (e: any) { toast.error(e.message || "Failed to load design job"); }
   };
 
+  const deleteJob = async (id: string, title?: string, status?: string) => {
+    if (status === "rendering") { toast.error("Render in progress — wait for it to finish, then delete"); return; }
+    if (!window.confirm(`Delete design job${title ? ` "${title}"` : ""}?\n\nThis removes the job, its preview stills and its rendered video from the server. This cannot be undone.`)) return;
+    try {
+      const r = await fetch(`${API_BASE}/design/jobs/${id}`, { method: "DELETE" });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(errMsg(d, "Failed to delete design job", r.status));
+      toast.success("Design job deleted");
+      if (job?.id === id) setJob(null);
+      refreshJobs();
+    } catch (e: any) { toast.error(e.message || "Failed to delete design job"); }
+  };
+
   const copyVideoLink = async () => {
     if (!videoFile || !job) return;
     const url = fileUrl(job, videoFile);
@@ -364,13 +377,16 @@ export default function Design() {
                   const badgeBg = ["completed", "done"].includes(j.status) ? "#047857" : failed ? "#7f1d1d" : "#854d0e";
                   const id = j.id || j.job_id;
                   return (
-                    <button key={id} type="button" onClick={() => openJob(id)} style={{ display: "flex", alignItems: "center", gap: "0.6rem", textAlign: "left", width: "100%", background: job?.id === id ? "rgba(34,211,238,0.08)" : "#0c0c0f", border: `1px solid ${job?.id === id ? "rgba(34,211,238,0.4)" : "rgba(255,255,255,0.08)"}`, borderRadius: "8px", padding: "0.5rem 0.7rem", cursor: "pointer" }}>
+                    <div key={id} onClick={() => openJob(id)} style={{ display: "flex", alignItems: "center", gap: "0.6rem", textAlign: "left", width: "100%", background: job?.id === id ? "rgba(34,211,238,0.08)" : "#0c0c0f", border: `1px solid ${job?.id === id ? "rgba(34,211,238,0.4)" : "rgba(255,255,255,0.08)"}`, borderRadius: "8px", padding: "0.5rem 0.7rem", cursor: "pointer" }}>
                       <span style={{ flex: 1, minWidth: 0 }}>
                         <span style={{ display: "block", fontSize: "0.82rem", color: "#fff", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{jobTitle(j)}</span>
                         <span style={{ display: "block", fontSize: "0.72rem", color: "#888" }}>{j.status}{timeAgo(j.created_at) ? ` · ${timeAgo(j.created_at)}` : ""}</span>
                       </span>
                       <span style={{ fontSize: "0.68rem", fontWeight: 900, padding: "0.15rem 0.55rem", borderRadius: "999px", background: badgeBg, color: "#fff", textTransform: "uppercase", flexShrink: 0 }}>{j.status}</span>
-                    </button>
+                      <button type="button" title="Delete job, stills and rendered video" onClick={(e) => { e.stopPropagation(); deleteJob(id, jobTitle(j), j.status); }} style={{ display: "inline-flex", alignItems: "center", background: "transparent", border: "1px solid rgba(255,255,255,0.12)", borderRadius: "6px", padding: "0.3rem", color: "#fca5a5", cursor: "pointer", flexShrink: 0 }}>
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -396,7 +412,12 @@ export default function Design() {
                       <ElapsedTimer from={job.created_at} frozenAt={isDone || job.status === "error" || job.status === "failed" ? (job.completed_at || job.updated_at || null) : null} style={{ marginLeft: "0.3rem" }} />
                     </div>
                   </div>
-                  <span style={{ fontSize: "0.68rem", fontWeight: 900, padding: "0.2rem 0.6rem", borderRadius: "999px", background: ["completed", "done"].includes(job.status) ? "#047857" : job.status === "error" || job.status === "failed" ? "#7f1d1d" : "#854d0e", color: "#fff", textTransform: "uppercase" }}>{job.status}</span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                    <span style={{ fontSize: "0.68rem", fontWeight: 900, padding: "0.2rem 0.6rem", borderRadius: "999px", background: ["completed", "done"].includes(job.status) ? "#047857" : job.status === "error" || job.status === "failed" ? "#7f1d1d" : "#854d0e", color: "#fff", textTransform: "uppercase" }}>{job.status}</span>
+                    <button type="button" title="Delete job, stills and rendered video" onClick={() => deleteJob(job.id, jobTitle(job), job.status)} style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.35)", borderRadius: "6px", padding: "0.3rem 0.55rem", color: "#fca5a5", cursor: "pointer", fontSize: "0.72rem", fontWeight: 700 }}>
+                      <Trash2 size={13} /> Delete
+                    </button>
+                  </span>
                 </div>
                 {job.brief && <div style={{ fontSize: "0.82rem", color: "#ccc", marginTop: "0.6rem", whiteSpace: "pre-wrap" }}>{job.brief}</div>}
                 {(job.error || job.error_message) && (
