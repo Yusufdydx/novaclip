@@ -176,6 +176,10 @@ async function renderVideoJob({renderId, jobId, props, sourceFileRel}) {
       composition: {...comp, width, height, durationInFrames},
       serveUrl,
       codec: 'h264',
+      // 2GB VPS / 1GiB cgroup: Remotion's default parallel frame rendering
+      // OOM-kills the ffmpeg pipe (SIGKILL at frame 49). Serialize frames;
+      // slower, but survives. Override with DESIGN_CONCURRENCY if desired.
+      concurrency: Math.max(1, Number(process.env.DESIGN_CONCURRENCY || 1) || 1),
       outputLocation: output,
       inputProps,
       onProgress: ({progress}) => { entry.pct = progress; },
