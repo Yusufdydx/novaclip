@@ -175,7 +175,7 @@ async function renderVideoJob({renderId, jobId, props, sourceFileRel}) {
     await renderMedia({
       composition: {...comp, width, height, durationInFrames},
       serveUrl,
-      codec: 'mp4',
+      codec: 'h264',
       outputLocation: output,
       inputProps,
       onProgress: ({progress}) => { entry.pct = progress; },
