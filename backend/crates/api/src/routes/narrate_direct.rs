@@ -554,7 +554,10 @@ async fn job_bundle(
                         for (j, sl) in slices.iter().enumerate() {
                             let ss = sl["source_start"].as_f64().unwrap_or(0.0);
                             let se = sl["source_end"].as_f64().unwrap_or(ss);
-                            args.extend(["-ss".into(), format!("{:.3}", ss), "-i".into(), source_path.clone(), "-t".into(), format!("{:.3}", (se - ss).max(0.1))]);
+                            // -t must precede -i to limit each input; after -i it
+                            // would be a single output limit and ffmpeg would
+                            // decode every input to EOF.
+                            args.extend(["-ss".into(), format!("{:.3}", ss), "-t".into(), format!("{:.3}", (se - ss).max(0.1)), "-i".into(), source_path.clone()]);
                             graph.push_str(&format!("[{}:v]", j));
                         }
                         graph.push_str(&format!("concat=n={}:v=1:a=0,format=yuv420p[v]", slices.len()));
