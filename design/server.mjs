@@ -96,14 +96,16 @@ async function resolveSource(props, sourceFileRel) {
     // so staging a new file must invalidate the bundle cache to force
     // a re-bundle that includes it.
     let destOk = false;
-    try { await fs.access(dest); destOk = true; } catch {}
+    try {
+      await fs.access(dest);
+      destOk = !(await fs.lstat(dest)).isSymbolicLink();
+    } catch {}
     if (!destOk) {
       await fs.rm(dest, {force: true});
-      try {
-        await fs.symlink(found, dest);
-      } catch {
-        await fs.copyFile(found, dest);
-      }
+      // Real copy, not a symlink: the bundler preserves symlinks in the
+      // bundle snapshot, and Remotion's static server rejects symlink
+      // targets outside the bundle root (404 on staticFile).
+      await fs.copyFile(found, dest);
       bundlePromise = null;
     }
   }
