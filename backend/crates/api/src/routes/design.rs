@@ -1472,7 +1472,7 @@ async fn start_render_github(
         .bearer_auth(&state.config.github_dispatch_token)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .json(json!({
+        .json(&json!({
             "ref": "main",
             "inputs": {"job_id": id, "api_base": api_base, "ref": "diet"},
         }))
@@ -1497,6 +1497,16 @@ async fn start_render_github(
     Ok(Json(fetch_job(state, id).await?))
 }
 
+async fn gh_get_json(state: &AppState, url: String) -> Option<Value> {
+    reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&state.config.github_dispatch_token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .timeout(std::time::Duration::from_secs(30))
+        .send().await.ok()?.json::<Value>().await.ok()
+}
+
 async fn poll_github_render(
     state: &AppState,
     id: &str,
@@ -1512,20 +1522,7 @@ async fn poll_github_render(
     }
     let repo = &state.config.github_repo;
     let final_url = format!("https://github.com/{}/actions/runs/{}", repo, run_id);
-    let client = reqwest::Client::new();
-    let get_json = |url: String| {
-        let client = client.clone();
-        let token = state.config.github_dispatch_token.clone();
-        async move {
-            client.get(&url)
-                .bearer_auth(&token)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .timeout(std::time::Duration::from_secs(30))
-                .send().await.ok()?.json::<Value>().await.ok()
-        }
-    };
-    let run = get_json(format!(
+    let run = gh_get_json(state, format!(
         "https://api.github.com/repos/{}/actions/runs/{}",
         repo, run_id
     )).await?;
@@ -1554,7 +1551,7 @@ async fn poll_github_render(
     if run_status == "in_progress" {
         // Best-effort current step name for the progress label.
         let mut stage = "Rendering on GitHub…".to_string();
-        if let Some(jobs) = get_json(format!(
+        if let Some(jobs) = gh_get_json(state, format!(
             "https://api.github.com/repos/{}/actions/runs/{}/jobs?per_page=10",
             repo, run_id
         )).await {

@@ -40,7 +40,7 @@ jobs:
         working-directory: ./backend
         run: |
           set +e
-          cargo check -p novaclip-api 2>&1 | tee /tmp/cargo-check.log
+          cargo check -p novaclip-api --color never 2>&1 | tee /tmp/cargo-check.log
           code=${PIPESTATUS[0]}
           if [ $code -ne 0 ]; then
             python3 - <<'PYEOF'
