@@ -585,6 +585,16 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--save-debug-preview", action="store_true")
     parser.add_argument("--debug-path", default="")
+    # P10 (Colab workflow): export per-frame crop rectangles as JSON instead
+    # of (or in addition to) rendering. Frames are
+    # {"f":frame_idx,"t":seconds,"x","y","w","h"} with x/y/w/h normalized to
+    # the source frame; split-layout frames use {"split":[[x,y,w,h],[x,y,w,h]]}.
+    parser.add_argument("--tracks-out", default="")
+    parser.add_argument(
+        "--tracking-only",
+        action="store_true",
+        help="Only compute tracking + --tracks-out; skip frame writing and ffmpeg mux",
+    )
     parser.add_argument(
         "--log-level",
         default="INFO",
@@ -1958,19 +1968,22 @@ def process_video(args: argparse.Namespace) -> None:
         silent_video_path = tmpdir_path / "silent_vertical.mp4"
         debug_video_path = tmpdir_path / "debug_vertical.mp4"
 
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(
-            str(silent_video_path),
-            fourcc,
-            fps,
-            (args.output_width, args.output_height),
-        )
-        if not writer.isOpened():
-            raise RuntimeError("Could not create temporary output video")
+        tracks: list[dict] = []
+        writer = None
+        if not args.tracking_only:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(
+                str(silent_video_path),
+                fourcc,
+                fps,
+                (args.output_width, args.output_height),
+            )
+            if not writer.isOpened():
+                raise RuntimeError("Could not create temporary output video")
 
         debug_writer = None
         final_debug_path = None
-        if args.save_debug_preview:
+        if args.save_debug_preview and not args.tracking_only:
             final_debug_path = (
                 Path(args.debug_path)
                 if args.debug_path
@@ -2163,7 +2176,7 @@ def process_video(args: argparse.Namespace) -> None:
                 crop_w, crop_h = current_crop_size(
                     base_crop_w, base_crop_h, left_state.zoom, frame_w, frame_h
                 )
-                left_crop, _ = crop_frame(
+                left_crop, left_rect = crop_frame(
                     frame,
                     left_state.crop_center_x,
                     left_state.crop_center_y,
@@ -2199,7 +2212,7 @@ def process_video(args: argparse.Namespace) -> None:
                 crop_w, crop_h = current_crop_size(
                     base_crop_w, base_crop_h, right_state.zoom, frame_w, frame_h
                 )
-                right_crop, _ = crop_frame(
+                right_crop, right_rect = crop_frame(
                     frame,
                     right_state.crop_center_x,
                     right_state.crop_center_y,
@@ -2377,7 +2390,12 @@ def process_video(args: argparse.Namespace) -> None:
                 )
 
             if rendered_split:
-                writer.write(clean_out)
+                if args.tracks_out:
+                    def _rect(r):
+                        return [round(r[0] / frame_w, 5), round(r[1] / frame_h, 5), round((r[2] - r[0]) / frame_w, 5), round((r[3] - r[1]) / frame_h, 5)]
+                    tracks.append({"f": frame_idx, "t": round((frame_idx - 1) / fps, 3), "split": [_rect(left_rect), _rect(right_rect)]})
+                if writer is not None:
+                    writer.write(clean_out)
                 if debug_writer is not None:
                     debug_writer.write(clean_out)
             else:
@@ -2387,12 +2405,22 @@ def process_video(args: argparse.Namespace) -> None:
                 cropped, crop_rect = crop_frame(
                     frame, state.crop_center_x, state.crop_center_y, crop_w, crop_h
                 )
-                clean_out = cv2.resize(
-                    cropped,
-                    (args.output_width, args.output_height),
-                    interpolation=cv2.INTER_LINEAR,
-                )
-                writer.write(clean_out)
+                if args.tracks_out:
+                    tracks.append({
+                        "f": frame_idx,
+                        "t": round((frame_idx - 1) / fps, 3),
+                        "x": round(crop_rect[0] / frame_w, 5),
+                        "y": round(crop_rect[1] / frame_h, 5),
+                        "w": round((crop_rect[2] - crop_rect[0]) / frame_w, 5),
+                        "h": round((crop_rect[3] - crop_rect[1]) / frame_h, 5),
+                    })
+                if writer is not None:
+                    clean_out = cv2.resize(
+                        cropped,
+                        (args.output_width, args.output_height),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+                    writer.write(clean_out)
 
                 if debug_writer is not None:
                     dbg = draw_debug(
@@ -2428,36 +2456,57 @@ def process_video(args: argparse.Namespace) -> None:
                     saliency_telemetry.get("requested_backend"),
                 )
 
-        writer.release()
+        if writer is not None:
+            writer.release()
         if debug_writer is not None:
             debug_writer.release()
 
-        vf = build_video_filters(
-            post_restore=args.post_restore,
-        )
+        if args.tracks_out:
+            tracks_payload = {
+                "version": 1,
+                "kind": "novaclip_tracking",
+                "fps": fps,
+                "width": frame_w,
+                "height": frame_h,
+                "duration": (total_frames / fps) if fps else 0,
+                "preset": args.preset,
+                "layout": args.layout,
+                "frames": tracks,
+            }
+            Path(args.tracks_out).write_text(json.dumps(tracks_payload), encoding="utf-8")
+            logging.info("Wrote %s tracking frames to %s", len(tracks), args.tracks_out)
 
-        run_ffmpeg_mux(
-            silent_video_path=str(silent_video_path),
-            source_input_path=str(input_path),
-            final_output_path=str(output_path),
-            video_encoder=args.video_encoder,
-            audio_bitrate=args.audio_bitrate,
-            crf=args.crf,
-            preset=args.preset_ffmpeg,
-            vf=vf,
-        )
+        if args.tracking_only:
+            # No rendered output requested (e.g. Colab tracking-only run):
+            # the tracks JSON above is the deliverable.
+            pass
+        else:
+            vf = build_video_filters(
+                post_restore=args.post_restore,
+            )
 
-        if debug_writer is not None and final_debug_path is not None:
             run_ffmpeg_mux(
-                silent_video_path=str(debug_video_path),
+                silent_video_path=str(silent_video_path),
                 source_input_path=str(input_path),
-                final_output_path=str(final_debug_path),
+                final_output_path=str(output_path),
                 video_encoder=args.video_encoder,
                 audio_bitrate=args.audio_bitrate,
                 crf=args.crf,
                 preset=args.preset_ffmpeg,
-                vf=None,
+                vf=vf,
             )
+
+            if debug_writer is not None and final_debug_path is not None:
+                run_ffmpeg_mux(
+                    silent_video_path=str(debug_video_path),
+                    source_input_path=str(input_path),
+                    final_output_path=str(final_debug_path),
+                    video_encoder=args.video_encoder,
+                    audio_bitrate=args.audio_bitrate,
+                    crf=args.crf,
+                    preset=args.preset_ffmpeg,
+                    vf=None,
+                )
 
         saliency_telemetry = saliency_helper.get_telemetry()
         summary = {

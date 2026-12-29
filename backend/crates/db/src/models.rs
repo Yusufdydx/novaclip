@@ -101,6 +101,9 @@ pub struct GeneratedClip {
     pub words_json: Option<String>,
     /// Manual Custom crop keyframes [{t,x_frac}] (seconds relative to clip), when set by the user
     pub crop_keyframes_json: Option<String>,
+    /// P10 Colab tracking JSON (dense per-frame rects), when imported by the user
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracking_json: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

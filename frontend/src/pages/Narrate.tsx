@@ -65,7 +65,7 @@ export default function Narrate() {
   const [dUrl, setDUrl] = useState("");
   const [dQuality, setDQuality] = useState("1080");
   const [dAspect, setDAspect] = useState("9:16");
-  const [dCrop, setDCrop] = useState("ai");
+  const [dCrop, setDCrop] = useState("colab");
   const [dSubtitles, setDSubtitles] = useState(true);
   const [dVoRef, setDVoRef] = useState("");
   const [dVoName, setDVoName] = useState("");
@@ -728,7 +728,7 @@ export default function Narrate() {
               </select>
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Crop</label>
               <select value={dCrop} onChange={(e) => setDCrop(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
-                <option value="ai">AI (auto-place subject)</option><option value="auto">Auto (rotate L/C/R)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
+                <option value="colab">AI Tracking (Colab)</option><option value="ai">AI Screenshot</option><option value="auto">Auto (rotate L/C/R)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
               </select>
               <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.78rem", color: "#aaa", fontWeight: 700, cursor: "pointer" }}>
                 <input type="checkbox" checked={dSubtitles} onChange={(e) => setDSubtitles(e.target.checked)} style={{ accentColor: "var(--accent)" }} /> Burn subtitles (yours + source, merged)
@@ -825,6 +825,27 @@ export default function Narrate() {
                         <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value, keyframes: undefined })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="auto">Auto (rotate)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
                         {s.crop_source === "ai" && <span style={{ background: "rgba(34,211,238,0.15)", color: "#22d3ee", fontSize: "0.68rem", fontWeight: 700 }}>AI placed ✓</span>}
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => setCropModalSeg(s.instruction_index)} title="Custom: drag the 9:16 frame over source screenshots (start/mid/end)" style={{ color: "#22d3ee", fontWeight: 700 }}>Custom{ed.keyframes?.length ? " ✓" : ""}</button>
+                        {s.tracking_pending && <span style={{ background: "rgba(251,191,36,0.15)", color: "#fbbf24", fontSize: "0.68rem", fontWeight: 700 }}>Tracking pending</span>}
+                        {Array.isArray(s.tracking_rects) && s.tracking_rects.length > 0 && <span style={{ background: "rgba(34,211,238,0.15)", color: "#22d3ee", fontSize: "0.68rem", fontWeight: 700 }}>Tracked ✓</span>}
+                        <a href={`${API_BASE}/narrate-direct/jobs/${dJobId}/segment-bundle?seg=${s.instruction_index}`} title="Download segment + manifest + commands for Google Colab tracking" style={{ color: "#a78bfa", fontSize: "0.72rem", fontWeight: 700, textDecoration: "none" }}>Colab bundle</a>
+                        <label title="Upload tracking JSON from Colab (tools/colab_reframe.ipynb)" style={{ color: "#a78bfa", fontSize: "0.72rem", fontWeight: 700, cursor: "pointer" }}>
+                          Import tracking
+                          <input type="file" accept=".json,application/json" hidden onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = "";
+                            if (!f) return;
+                            f.text().then((txt) => {
+                              try {
+                                const data = JSON.parse(txt);
+                                if (!Array.isArray(data.frames) || !data.frames.length) throw new Error("Tracking JSON has no frames");
+                                setDPlan((p: any) => p ? { ...p, edl: { ...p.edl, segments: p.edl.segments.map((x: any) => x.type === "evidence" && x.instruction_index === s.instruction_index ? { ...x, tracking_rects: data.frames, tracking_pending: false } : x) } } : p);
+                                toast.success("Tracking imported for this moment — saved with Save edits & render");
+                              } catch (err: any) {
+                                toast.error(err.message || "Invalid tracking JSON");
+                              }
+                            });
+                          }} />
+                        </label>
                         {lowConf && (
                           <label style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", cursor: "pointer", fontWeight: 700, color: "#fbbf24" }}>
                             <input type="checkbox" checked={ed.acked} onChange={(e) => setEd({ acked: e.target.checked })} style={{ accentColor: "var(--accent)" }} /> I reviewed this low-confidence match

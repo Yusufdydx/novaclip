@@ -82,6 +82,17 @@ export const api = {
     return r.ok;
   },
 
+  async importTracking(taskId: string, clipId: string, tracking: object) {
+    const r = await fetch(`${API_BASE}/tasks/${taskId}/clips/${clipId}/tracking`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(tracking),
+    });
+    const d = await r.json().catch(() => ({} as any));
+    if (!r.ok) throw new Error((d as any).error || "Tracking import failed");
+    return d;
+  },
+
   async recropClip(taskId: string, clipId: string, position: string) {
     const r = await fetch(`${API_BASE}/tasks/${taskId}/clips/${clipId}/recrop`, {
       method: "POST",

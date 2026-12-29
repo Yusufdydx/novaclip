@@ -8,7 +8,7 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{extract_clip, render_keyframed_video};
+use crate::pipeline::clip::{extract_clip, render_keyframed_video, render_tracked_video, TrackRect};
 use crate::pipeline::dedup::timestamp_to_seconds;
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{extract_video_id, resolve_upload_path};
@@ -316,6 +316,154 @@ pub async fn recrop(db: &DbPool, task_id: &str, clip: &GeneratedClip, position: 
         }
     }
     Ok(final_path.to_str().unwrap_or_default().to_string())
+}
+
+/// P10: import a Colab tracking JSON (dense per-frame rects) for one clip:
+/// render tracked from the retained source, re-burn captions, persist the
+/// JSON. When every clip of a Colab-mode task has tracking, the task is
+/// marked completed.
+pub async fn import_tracking(
+    db: &DbPool,
+    task_id: &str,
+    clip: &GeneratedClip,
+    tracking: &serde_json::Value,
+) -> Result<String> {
+    // Parse + validate rects (single-layout only in v1).
+    let frames = tracking
+        .get("frames")
+        .and_then(|f| f.as_array())
+        .context("tracking JSON missing frames array")?;
+    if frames.iter().any(|f| f.get("split").is_some()) {
+        bail!("Split-screen tracking is not supported by import yet — re-run in Colab with layout single");
+    }
+    let mut rects: Vec<TrackRect> = frames
+        .iter()
+        .filter_map(|f| {
+            Some(TrackRect {
+                t: f["t"].as_f64()?,
+                x: f["x"].as_f64()?.clamp(0.0, 1.0),
+                y: f["y"].as_f64()?.clamp(0.0, 1.0),
+                w: f["w"].as_f64()?.clamp(0.01, 1.0),
+                h: f["h"].as_f64()?.clamp(0.01, 1.0),
+            })
+        })
+        .collect();
+    if rects.len() < 2 {
+        bail!("tracking JSON has too few frames");
+    }
+    rects.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    let last_t = rects.last().map(|r| r.t).unwrap_or(0.0);
+    if last_t < clip.duration - 2.0 {
+        bail!("tracking ends at {:.1}s but clip is {:.1}s — wrong segment or truncated run", last_t, clip.duration);
+    }
+
+    let task = get_task(db, task_id).await?;
+    let temp_dir = std::env::var("TEMP_DIR").unwrap_or_else(|_| "temp".into());
+    let source = locate_source(&task, &temp_dir)?;
+    if !source.exists() {
+        bail!("Source video no longer available on server (deleted or expired)");
+    }
+    let (src_w, src_h) = probe_size(source.to_str().context("bad source path")?).await?;
+    if let (Some(tw), Some(th)) = (tracking["width"].as_u64(), tracking["height"].as_u64()) {
+        if (tw as i64 - src_w as i64).abs() > 4 || (th as i64 - src_h as i64).abs() > 4 {
+            bail!("tracking frame {}x{} does not match clip source {}x{} — wrong segment", tw, th, src_w, src_h);
+        }
+    }
+
+    let output_dir = Path::new(&clip.file_path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let stem = clip.filename.trim_end_matches(".mp4");
+    let stem = stem.strip_suffix("-captioned").unwrap_or(stem);
+    let slug = match stem.rsplit_once("-clip") {
+        Some((head, tail)) if tail.chars().all(|c| c.is_ascii_digit()) && !head.is_empty() => head.to_string(),
+        Some((head, _)) => head.to_string(),
+        None => "clip".to_string(),
+    };
+    let start_secs = timestamp_to_seconds(&clip.start_time);
+    let end_secs = timestamp_to_seconds(&clip.end_time);
+    let prefix = format!("{}-clip{:02}", slug, clip.clip_order + 1);
+    let joined = render_tracked_video(
+        &source, &output_dir, &format!("{}-tk", prefix), start_secs, end_secs,
+        &task.aspect_ratio, &rects, src_w, src_h,
+    ).await?;
+    let out_name = output_dir.join(format!("{}.mp4", prefix));
+    let dur = (end_secs - start_secs).max(0.1);
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-i", joined.to_str().context("bad joined path")?,
+               "-ss", &format!("{:.3}", start_secs), "-i", source.to_str().context("bad source path")?,
+               "-t", &format!("{:.3}", dur), "-map", "0:v", "-map", "1:a",
+               "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+               out_name.to_str().context("bad out path")?])
+        .status().await?;
+    let _ = tokio::fs::remove_file(&joined).await;
+    if !status.success() { bail!("Tracked render audio mux failed"); }
+
+    // Re-burn captions from the clip's stored words (same as recrop).
+    let mut final_path = out_name.clone();
+    let mut new_clean: Option<PathBuf> = None;
+    if task.add_subtitles {
+        let mut style = get_caption_style(&task.caption_template, &task.font_family, task.font_size, &task.font_color);
+        let h = task.highlight_color.trim_start_matches('#');
+        if h.len() == 6 {
+            style.highlight_color = format!("&H00{}{}{}&", &h[4..6], &h[2..4]);
+        }
+        style.word_pop = task.caption_animation == "word_pop";
+        if task.caption_pos_y >= 0.0 { style.position_y_frac = task.caption_pos_y; }
+        style.position_x_frac = task.caption_pos_x.clamp(0.05, 0.95);
+        let words: Vec<DeepgramWord> = clip
+            .words_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        if !words.is_empty() {
+            let (w, ht) = output_dimensions(&task.aspect_ratio);
+            let raw_stem = out_name.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            match burn_captions(&out_name, &output_dir, &words, 0.0, &style, clip.hook_title.as_deref(), clip.duration, w, ht, &raw_stem).await {
+                Ok(p) => {
+                    new_clean = Some(out_name.clone());
+                    final_path = p;
+                }
+                Err(e) => {
+                    tracing::warn!("Tracked import caption burn failed, keeping raw clip: {}", e);
+                }
+            }
+        }
+    }
+
+    let old_paths: Vec<String> = std::iter::once(clip.file_path.clone())
+        .chain(clip.clean_path.clone().into_iter())
+        .collect();
+    let clean_str = new_clean.as_ref().map(|p| p.to_str().unwrap_or_default().to_string());
+    save_video(db, &clip.id, &final_path, clean_str.as_deref()).await?;
+    let tracking_str = serde_json::to_string(tracking)?;
+    let _ = sqlx::query("UPDATE generated_clips SET tracking_json = ?, crop_keyframes_json = NULL, updated_at = datetime('now') WHERE id = ?")
+        .bind(&tracking_str).bind(&clip.id).execute(db).await;
+    for old in old_paths {
+        let keep = old == utf8(&final_path).unwrap_or_default()
+            || clean_str.as_deref() == Some(old.as_str());
+        if !keep && !old.trim().is_empty() {
+            tokio::fs::remove_file(&old).await.ok();
+        }
+    }
+    // Complete the task when every clip has tracking (Colab pause flow).
+    if task.crop_position == "colab" {
+        let (total, done): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(tracking_json IS NOT NULL), 0) FROM generated_clips WHERE task_id = ?",
+        )
+        .bind(task_id)
+        .fetch_one(db)
+        .await
+        .unwrap_or((0, 0));
+        if total > 0 && done >= total {
+            let _ = sqlx::query("UPDATE tasks SET status = 'completed', progress = 100, progress_message = 'All clips ready!', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0")
+                .bind(task_id)
+                .execute(db)
+                .await;
+        }
+    }
+    Ok(utf8(&final_path)?.to_string())
 }
 
 /// Burn captions onto the clean copy of a clip and make that the clip's video.

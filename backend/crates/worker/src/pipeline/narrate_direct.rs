@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use novaclip_db::DbPool;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{build_crop_filter, render_keyframed_video, resolve_crop_position, slugify_title};
+use crate::pipeline::clip::{build_crop_filter, render_keyframed_video, render_tracked_video, resolve_crop_position, slugify_title, TrackRect};
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{
     download_youtube, extract_audio, get_video_duration, resolve_upload_path,
@@ -1316,6 +1316,9 @@ instruction_index: Some(ii),
                         ev_seg["crop_source"] = json!("ai");
                     }
                 }
+                if cfg.crop_position == "colab" {
+                    ev_seg["tracking_pending"] = json!(true);
+                }
                 segments.push(ev_seg);
                 let cap_start = caption_words.len();
                 caption_words.extend(shift_words(&source_words_vec, *st, *en, cursor));
@@ -1592,8 +1595,15 @@ async fn render_direct(
             if conf < CONFIDENCE_MIN && seg["acked"].as_bool() != Some(true) {
                 bail!("Render refused: unacknowledged low-confidence evidence at instruction {}", seg["instruction_index"]);
             }
+            // P10: Colab mode requires imported tracking for every evidence segment.
+            if cfg.crop_position == "colab"
+                && seg.get("tracking_rects").and_then(|r| r.as_array()).map(|a| a.is_empty()).unwrap_or(true)
+            {
+                bail!("Render refused: Colab tracking JSON missing for moment {} — download its Colab bundle, run tracking, and import the JSON first", seg["instruction_index"].as_u64().unwrap_or(0) + 1);
+            }
         }
     }
+    let (src_w, src_h) = crate::pipeline::edit::probe_size(source_path.to_str().unwrap_or_default()).await.unwrap_or((1920, 1080));
 
     let mut total_est = edl["estimated_duration"].as_f64().unwrap_or(0.0);
     let src_len = tokio::fs::metadata(&source_path).await.map(|m| m.len()).unwrap_or(0);
@@ -1670,7 +1680,29 @@ async fn render_direct(
                 let kfs: Vec<(f64, f64)> = seg["crop_keyframes"].as_array()
                     .map(|arr| arr.iter().filter_map(|k| Some((k["t"].as_f64()?, k["x_frac"].as_f64()?.clamp(0.0, 1.0)))).collect())
                     .unwrap_or_default();
-                if !kfs.is_empty() {
+                // P10: imported Colab tracking rects take precedence.
+                let trects: Vec<TrackRect> = seg["tracking_rects"].as_array()
+                    .map(|arr| arr.iter().filter_map(|r| Some(TrackRect {
+                        t: r["t"].as_f64()?,
+                        x: r["x"].as_f64()?.clamp(0.0, 1.0),
+                        y: r["y"].as_f64()?.clamp(0.0, 1.0),
+                        w: r["w"].as_f64()?.clamp(0.01, 1.0),
+                        h: r["h"].as_f64()?.clamp(0.01, 1.0),
+                    })).collect())
+                    .unwrap_or_default();
+                if !trects.is_empty() {
+                    let prefix = format!("{}-seg{:02}-evtk", slug, i + 1);
+                    let joined = render_tracked_video(&source_path, output_dir, &prefix, ss, se, &cfg.aspect_ratio, &trects, src_w, src_h).await?;
+                    let res = run_ffmpeg(&[
+                        "-y".into(), "-i".into(), joined.to_str().context("bad path")?.to_string(),
+                        "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
+                        "-t".into(), dur.to_string(), "-map".into(), "0:v".into(), "-map".into(), "1:a".into(),
+                        "-af".into(), afade, "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-shortest".into(),
+                        out_path.to_str().context("bad path")?.to_string(),
+                    ]).await;
+                    let _ = tokio::fs::remove_file(&joined).await;
+                    res?;
+                } else if !kfs.is_empty() {
                     // User-placed keyframed crop: silent keyframed video + source audio w/ fades
                     let prefix = format!("{}-seg{:02}-evkf", slug, i + 1);
                     let joined = render_keyframed_video(&source_path, output_dir, &prefix, ss, se, &cfg.aspect_ratio, &kfs).await?;

@@ -181,6 +181,22 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
     }
   };
 
+  const importTrackingFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    e.stopPropagation();
+    try {
+      const data = JSON.parse(await f.text());
+      toast.success("Importing tracking — rendering clip…");
+      await api.importTracking(taskId, clip.id, data);
+      toast.success("Tracking imported — clip re-rendered");
+      window.location.reload();
+    } catch (err: any) {
+      toast.error(err.message || "Tracking import failed");
+    }
+  };
+
   const deleteClip = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!confirm("Delete this clip?")) return;
@@ -309,6 +325,16 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
           <button className="btn btn-ghost btn-sm" onClick={(e) => { e.stopPropagation(); setShowCrop(true); }} title="Custom: drag the 9:16 frame over source screenshots" style={{ color: "#22d3ee", flexShrink: 0, padding: "0.5rem 0.55rem", fontSize: "0.72rem", fontWeight: 700 }}>
             Custom
           </button>
+          {(clip as any).tracking_json && (
+            <span style={{ color: "#22d3ee", fontSize: "0.68rem", fontWeight: 700, flexShrink: 0 }}>Tracked ✓</span>
+          )}
+          <a href={`${API_BASE}/tasks/${taskId}/clips/${clip.id}/colab-bundle`} onClick={(e) => e.stopPropagation()} title="Download segment + manifest + commands for Google Colab tracking" style={{ color: "#a78bfa", flexShrink: 0, padding: "0.5rem 0.55rem", fontSize: "0.72rem", fontWeight: 700, textDecoration: "none" }}>
+            Colab bundle
+          </a>
+          <label title="Upload tracking JSON from Colab (tools/colab_reframe.ipynb)" style={{ color: "#a78bfa", flexShrink: 0, padding: "0.5rem 0.55rem", fontSize: "0.72rem", fontWeight: 700, cursor: "pointer" }}>
+            Import tracking
+            <input type="file" accept=".json,application/json" hidden onChange={importTrackingFile} />
+          </label>
           {(["left", "center", "right"] as const).map((pos) => (
             <button key={pos} className="btn btn-ghost btn-sm" onClick={(e) => recrop(pos, e)} title={`Re-crop ${pos}`} style={{ color: "#aaa", flexShrink: 0, padding: "0.5rem 0.55rem", fontSize: "0.72rem", fontWeight: 700, textTransform: "capitalize" }}>
               {pos === "left" ? "◀ L" : pos === "right" ? "R ▶" : "C"}

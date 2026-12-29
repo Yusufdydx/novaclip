@@ -18,6 +18,7 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/render", post(render_job))
         .route("/narrate-direct/jobs/{id}/correction", post(submit_correction))
         .route("/narrate-direct/jobs/{id}/frame", get(evidence_frame))
+        .route("/narrate-direct/jobs/{id}/segment-bundle", get(segment_bundle))
 }
 
 #[derive(Deserialize)]
@@ -66,6 +67,7 @@ async fn create_job(
         Some("right") => "right",
         Some("auto") => "auto",
         Some("ai") => "ai",
+        Some("colab") => "colab",
         _ => "center",
     };
     let source_quality = match req.source_quality.as_deref() {
@@ -388,6 +390,73 @@ async fn evidence_frame(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("image/jpeg"),
     )], bytes))
+}
+
+/// P10: Colab bundle for one evidence segment (raw segment + manifest + commands).
+async fn segment_bundle(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    use axum::http::HeaderValue;
+    let seg_idx: usize = params.get("seg").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (_status, source_path_opt, _vo, _ss, _sa, _sp, _def, _m, edl_json, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let source_path = source_path_opt
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Source video no longer available on server"}))))?;
+    let edl: Value = serde_json::from_str(edl_json.as_deref().unwrap_or("{}")).unwrap_or(json!({}));
+    let seg = edl["segments"].as_array().and_then(|arr| {
+        arr.iter().find(|s| s["type"] == "evidence" && s["instruction_index"].as_u64() == Some(seg_idx as u64))
+    }).ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Evidence segment not found"}))))?.clone();
+    let ss = seg["source_start"].as_f64().unwrap_or(0.0);
+    let se = seg["source_end"].as_f64().unwrap_or(ss);
+    let dur = (se - ss).max(0.1);
+
+    let temp_dir = std::path::PathBuf::from(std::env::var("TEMP_DIR").unwrap_or_else(|_| "temp".into()));
+    let cache = temp_dir.join(format!("colab-direct-{}-seg{}.mp4", &id[..8.min(id.len())], seg_idx));
+    if !cache.exists() {
+        let status = tokio::process::Command::new("ffmpeg")
+            .args(["-y", "-ss", &format!("{:.3}", ss), "-i", &source_path,
+                   "-t", &format!("{:.3}", dur), "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                   "-c:a", "aac", "-b:a", "128k", cache.to_str().unwrap_or_default()])
+            .status().await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Segment extract failed: {}", e)}))))?;
+        if !status.success() {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Segment extract failed"}))));
+        }
+    }
+    let segment = tokio::fs::read(&cache).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let (src_w, src_h) = novaclip_worker::pipeline::edit::probe_size(&source_path).await.unwrap_or((0, 0));
+    let (preset, layout, skip, aspect): (String, String, i32, String) = sqlx::query_as(
+        "SELECT reframe_preset, reframe_layout, reframe_frame_skip, aspect_ratio FROM tasks WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or_else(|_| ("talking_head".into(), "single".into(), 1, "9:16".into()));
+    let label = format!("direct-moment-{}", seg_idx + 1);
+    let manifest = json!({
+        "kind": "novaclip_colab_bundle",
+        "version": 1,
+        "task_id": id,
+        "instruction_index": seg_idx,
+        "label": label,
+        "start_sec": ss,
+        "end_sec": se,
+        "duration_sec": dur,
+        "width": src_w,
+        "height": src_h,
+        "aspect_ratio": aspect,
+        "preset": preset,
+        "layout": layout,
+        "speaker_aware": false,
+        "frame_skip": skip.max(1),
+    });
+    let commands = crate::routes::clips::colab_commands_text(&preset, &layout, skip.max(1), false);
+    let bytes = crate::routes::clips::build_colab_bundle(&segment, &manifest, &commands, None)?;
+    let disp = HeaderValue::try_from(format!("attachment; filename=\"{}-colab-bundle.zip\"", label))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"colab-bundle.zip\""));
+    Ok(([(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/zip")), (axum::http::header::CONTENT_DISPOSITION, disp)], axum::body::Body::from(bytes)))
 }
 
 async fn retry_plan(

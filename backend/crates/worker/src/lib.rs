@@ -236,12 +236,22 @@ async fn process_task(db: DbPool, task_id: Uuid) -> anyhow::Result<()> {
         std_result?;
     }
 
-    sqlx::query(
-        "UPDATE tasks SET status = 'completed', progress = 100, progress_message = 'All clips ready!', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0"
-    )
-    .bind(&task_id_str)
-    .execute(&db)
-    .await?;
+    // P10: a Colab-mode task pauses at awaiting_tracking inside
+    // process_standard_task — don't overwrite that with completed.
+    let cur_status: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
+        .bind(&task_id_str)
+        .fetch_optional(&db)
+        .await
+        .ok()
+        .flatten();
+    if cur_status.as_deref() != Some("awaiting_tracking") {
+        sqlx::query(
+            "UPDATE tasks SET status = 'completed', progress = 100, progress_message = 'All clips ready!', completed_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0"
+        )
+        .bind(&task_id_str)
+        .execute(&db)
+        .await?;
+    }
 
     info!("Task {} completed", task_id);
     Ok(())
@@ -455,6 +465,10 @@ async fn process_standard_task(
     let total_clips = deduped.len();
 
     let use_reframe = cfg.auto_vertical_reframe && cfg.aspect_ratio == "9:16";
+    // P10 Colab mode: render raw uncropped segments and pause at
+    // awaiting_tracking; the user imports per-clip tracking JSON (Colab)
+    // which renders tracked + captions and completes the task.
+    let colab_mode = cfg.crop_position == "colab" && cfg.aspect_ratio == "9:16" && !use_reframe;
 
     for (i, seg) in deduped.iter().enumerate() {
         if check_cancelled(db, task_id_str).await {
@@ -567,7 +581,7 @@ async fn process_standard_task(
                 &seg.end_time,
                 &cfg.aspect_ratio,
                 &task_id.to_string(),
-                use_reframe,
+                use_reframe || colab_mode,
                 &title_slug,
                 &clip_crop,
             )
@@ -681,7 +695,11 @@ async fn process_standard_task(
         };
         let mut clean_path: Option<PathBuf> = None;
 
-        let final_path = if cfg.add_subtitles {
+        let final_path = if colab_mode {
+            // P10: raw uncropped segment is the deliverable for now; captions
+            // are burned at tracking-import time.
+            clip_for_captions
+        } else if cfg.add_subtitles {
             match burn_captions(
                 &clip_for_captions,
                 output_dir,
@@ -712,7 +730,9 @@ async fn process_standard_task(
             clip_for_captions
         };
 
-        let boosted_path = if cfg.originality_boost != "none" {
+        let boosted_path = if colab_mode {
+            final_path
+        } else if cfg.originality_boost != "none" {
             let stem = final_path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
@@ -774,6 +794,18 @@ async fn process_standard_task(
     }
 
     tokio::fs::remove_file(&audio_path).await.ok();
+    if colab_mode && total_clips > 0 {
+        // P10 pause: raw segments are saved; import of each clip's Colab
+        // tracking JSON renders it tracked and completes the task.
+        sqlx::query("UPDATE tasks SET status = 'awaiting_tracking', progress = 95, progress_message = ?, updated_at = datetime('now') WHERE id = ? AND cancel_requested = 0")
+            .bind(format!("Waiting for Colab tracking JSON for {} clip(s) — use Colab bundle + Import tracking on each clip", total_clips))
+            .bind(task_id_str)
+            .execute(db)
+            .await
+            .ok();
+        info!("Standard task {} paused awaiting Colab tracking", task_id);
+        return Ok(());
+    }
     info!("Standard task {} completed — {} clips generated", task_id, total_clips);
     Ok(())
 }
