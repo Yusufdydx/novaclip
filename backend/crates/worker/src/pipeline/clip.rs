@@ -164,48 +164,90 @@ pub async fn render_keyframed_video(
     Ok(joined)
 }
 
-/// One imported tracking rectangle (P10): t = seconds from segment start,
-/// x/y/w/h normalized to the SOURCE frame (0..1).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TrackRect {
+/// One imported tracking entry (P10/P11): t = seconds from segment start,
+/// rects = normalized (x,y,w,h) crop rects in the SOURCE frame — 1 rect for
+/// single layout, 2 for split. `stacked` distinguishes top/bottom panes
+/// (split_tb) from side-by-side panes (split).
+#[derive(Debug, Clone)]
+pub struct TrackEntry {
     pub t: f64,
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
+    pub rects: Vec<(f64, f64, f64, f64)>,
+    pub stacked: bool,
 }
 
-/// Interpolated normalized rect at time t (componentwise linear, clamped ends).
-pub fn rect_at(rects: &[TrackRect], t: f64) -> (f64, f64, f64, f64) {
-    if rects.is_empty() {
-        return (0.25, 0.0, 0.5, 1.0);
+/// Interpolated entry at time t. Componentwise linear when neighbors have
+/// the same rect count/kind; otherwise the nearer entry wins (layout cuts).
+pub fn entry_at(entries: &[TrackEntry], t: f64) -> (Vec<(f64, f64, f64, f64)>, bool) {
+    if entries.is_empty() {
+        return (vec![(0.25, 0.0, 0.5, 1.0)], false);
     }
-    let first = &rects[0];
+    let first = &entries[0];
     if t <= first.t {
-        return (first.x, first.y, first.w, first.h);
+        return (first.rects.clone(), first.stacked);
     }
-    let last = &rects[rects.len() - 1];
+    let last = &entries[entries.len() - 1];
     if t >= last.t {
-        return (last.x, last.y, last.w, last.h);
+        return (last.rects.clone(), last.stacked);
     }
-    for w in rects.windows(2) {
+    for w in entries.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         if t >= a.t && t <= b.t {
-            if (b.t - a.t).abs() < 1e-9 {
-                return (b.x, b.y, b.w, b.h);
+            if a.rects.len() != b.rects.len() || a.stacked != b.stacked || (b.t - a.t).abs() < 1e-9 {
+                return if t - a.t <= b.t - t { (a.rects.clone(), a.stacked) } else { (b.rects.clone(), b.stacked) };
             }
             let f = (t - a.t) / (b.t - a.t);
-            let lerp = |u: f64, v: f64| u + (v - u) * f;
-            return (lerp(a.x, b.x), lerp(a.y, b.y), lerp(a.w, b.w), lerp(a.h, b.h));
+            let rects = a.rects.iter().zip(b.rects.iter()).map(|(ra, rb)| {
+                let lerp = |u: f64, v: f64| u + (v - u) * f;
+                (lerp(ra.0, rb.0), lerp(ra.1, rb.1), lerp(ra.2, rb.2), lerp(ra.3, rb.3))
+            }).collect();
+            return (rects, a.stacked);
         }
     }
-    (last.x, last.y, last.w, last.h)
+    (last.rects.clone(), last.stacked)
+}
+
+/// Parse tracking entries from a novaclip_tracking JSON `frames` array
+/// (single rects and/or split/split_tb pane rects). Invalid entries skipped.
+pub fn parse_track_entries(frames: &[serde_json::Value]) -> Vec<TrackEntry> {
+    frames.iter().filter_map(|f| {
+        let t = f["t"].as_f64()?;
+        for (key, stacked) in [("split_tb", true), ("split", false)] {
+            if let Some(arr) = f.get(key).and_then(|v| v.as_array()) {
+                let rects: Vec<(f64, f64, f64, f64)> = arr.iter().filter_map(|r| {
+                    let a = r.as_array()?;
+                    if a.len() < 4 { return None; }
+                    Some((a[0].as_f64()?.clamp(0.0, 1.0), a[1].as_f64()?.clamp(0.0, 1.0), a[2].as_f64()?.clamp(0.01, 1.0), a[3].as_f64()?.clamp(0.01, 1.0)))
+                }).take(2).collect();
+                if rects.len() == 2 {
+                    return Some(TrackEntry { t, rects, stacked });
+                }
+            }
+        }
+        Some(TrackEntry {
+            t,
+            stacked: false,
+            rects: vec![(
+                f["x"].as_f64()?.clamp(0.0, 1.0),
+                f["y"].as_f64()?.clamp(0.0, 1.0),
+                f["w"].as_f64()?.clamp(0.01, 1.0),
+                f["h"].as_f64()?.clamp(0.01, 1.0),
+            )],
+        })
+    }).collect()
+}
+
+fn rect_px(r: (f64, f64, f64, f64), src_w: u32, src_h: u32) -> (i64, i64, i64, i64) {
+    let cw = ((r.2 * src_w as f64).round() as i64).clamp(16, src_w as i64);
+    let ch = ((r.3 * src_h as f64).round() as i64).clamp(16, src_h as i64);
+    let cx = ((r.0 * src_w as f64).round() as i64).clamp(0, (src_w as i64 - cw).max(0));
+    let cy = ((r.1 * src_h as f64).round() as i64).clamp(0, (src_h as i64 - ch).max(0));
+    (cw, ch, cx, cy)
 }
 
 /// Render [start_secs, end_secs] of `source` as silent video following
-/// imported tracking rects (P10 Colab workflow): 0.5s chunks crop/resize to
-/// the output size, concatenated — the rect generalization of
-/// render_keyframed_video. Caller muxes audio. Returns joined silent file.
+/// imported tracking entries (P10/P11 Colab workflow): 0.5s chunks, single
+/// crop or two-pane (side/stacked) composition, concatenated. Caller muxes
+/// audio. Returns joined silent file.
 pub async fn render_tracked_video(
     source: &Path,
     output_dir: &Path,
@@ -213,7 +255,7 @@ pub async fn render_tracked_video(
     start_secs: f64,
     end_secs: f64,
     aspect_ratio: &str,
-    rects: &[TrackRect],
+    entries: &[TrackEntry],
     src_w: u32,
     src_h: u32,
 ) -> Result<PathBuf> {
@@ -225,19 +267,33 @@ pub async fn render_tracked_video(
     let mut idx = 0usize;
     while t < dur {
         let chunk = 0.5f64.min(dur - t);
-        let (nx, ny, nw, nh) = rect_at(rects, t + chunk / 2.0);
-        let cw = ((nw * src_w as f64).round() as i64).clamp(16, src_w as i64);
-        let ch = ((nh * src_h as f64).round() as i64).clamp(16, src_h as i64);
-        let cx = ((nx * src_w as f64).round() as i64).clamp(0, (src_w as i64 - cw).max(0));
-        let cy = ((ny * src_h as f64).round() as i64).clamp(0, (src_h as i64 - ch).max(0));
-        let vf = format!("crop={}:{}:{}:{},scale={}:{}:flags=lanczos,setsar=1", cw, ch, cx, cy, out_w, out_h);
+        let (rects, stacked) = entry_at(entries, t + chunk / 2.0);
         let part = output_dir.join(format!("{}-tk{:03}.mp4", prefix, idx));
-        let status = tokio::process::Command::new("ffmpeg")
-            .args(["-y", "-ss", &format!("{:.3}", start_secs + t), "-i", source.to_str().context("bad source path")?,
-                   "-t", &format!("{:.3}", chunk), "-vf", &vf, "-an",
-                   "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-                   part.to_str().context("bad part path")?])
-            .status().await?;
+        let src_s = source.to_str().context("bad source path")?;
+        let part_s = part.to_str().context("bad part path")?;
+        let status = if rects.len() >= 2 {
+            let (pw, ph) = if stacked { (out_w, out_h / 2) } else { (out_w / 2, out_h) };
+            let (w1, h1, x1, y1) = rect_px(rects[0], src_w, src_h);
+            let (w2, h2, x2, y2) = rect_px(rects[1], src_w, src_h);
+            let stack = if stacked { "vstack" } else { "hstack" };
+            let graph = format!(
+                "[0:v]split=2[a][b];[a]crop={}:{}:{}:{},scale={}:{}:flags=lanczos[a2];[b]crop={}:{}:{}:{},scale={}:{}:flags=lanczos[b2];[a2][b2]{}=inputs=2,setsar=1[v]",
+                w1, h1, x1, y1, pw, ph, w2, h2, x2, y2, pw, ph, stack
+            );
+            tokio::process::Command::new("ffmpeg")
+                .args(["-y", "-ss", &format!("{:.3}", start_secs + t), "-i", src_s,
+                       "-t", &format!("{:.3}", chunk), "-filter_complex", &graph, "-map", "[v]", "-an",
+                       "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", part_s])
+                .status().await?
+        } else {
+            let (cw, ch, cx, cy) = rect_px(rects[0], src_w, src_h);
+            let vf = format!("crop={}:{}:{}:{},scale={}:{}:flags=lanczos,setsar=1", cw, ch, cx, cy, out_w, out_h);
+            tokio::process::Command::new("ffmpeg")
+                .args(["-y", "-ss", &format!("{:.3}", start_secs + t), "-i", src_s,
+                       "-t", &format!("{:.3}", chunk), "-vf", &vf, "-an",
+                       "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", part_s])
+                .status().await?
+        };
         if !status.success() { bail!("Tracked chunk {} encode failed", idx); }
         parts.push(part);
         t += chunk;
@@ -350,15 +406,23 @@ mod tests {
     }
 
     #[test]
-    fn rect_at_interpolates_components() {
-        let rs = vec![
-            TrackRect { t: 0.0, x: 0.0, y: 0.1, w: 0.4, h: 0.8 },
-            TrackRect { t: 4.0, x: 0.5, y: 0.3, w: 0.2, h: 0.4 },
+    fn entry_at_interpolates_components() {
+        let es = vec![
+            TrackEntry { t: 0.0, rects: vec![(0.0, 0.1, 0.4, 0.8)], stacked: false },
+            TrackEntry { t: 4.0, rects: vec![(0.5, 0.3, 0.2, 0.4)], stacked: false },
         ];
-        assert_eq!(rect_at(&rs, -1.0), (0.0, 0.1, 0.4, 0.8));
-        let mid = rect_at(&rs, 2.0);
-        assert!((mid.0 - 0.25).abs() < 1e-9 && (mid.1 - 0.2).abs() < 1e-9 && (mid.2 - 0.3).abs() < 1e-9 && (mid.3 - 0.6).abs() < 1e-9);
-        assert_eq!(rect_at(&rs, 99.0), (0.5, 0.3, 0.2, 0.4));
-        assert_eq!(rect_at(&[], 1.0), (0.25, 0.0, 0.5, 1.0));
+        assert_eq!(entry_at(&es, -1.0).0, vec![(0.0, 0.1, 0.4, 0.8)]);
+        let mid = entry_at(&es, 2.0);
+        assert!((mid.0[0].0 - 0.25).abs() < 1e-9 && (mid.0[0].1 - 0.2).abs() < 1e-9 && (mid.0[0].2 - 0.3).abs() < 1e-9 && (mid.0[0].3 - 0.6).abs() < 1e-9);
+        assert_eq!(entry_at(&es, 99.0).0, vec![(0.5, 0.3, 0.2, 0.4)]);
+        // layout-length change: nearer entry wins, no crossfade
+        let mix = vec![
+            TrackEntry { t: 0.0, rects: vec![(0.0, 0.0, 0.5, 1.0)], stacked: false },
+            TrackEntry { t: 2.0, rects: vec![(0.0, 0.0, 0.5, 0.9), (0.5, 0.0, 0.5, 0.9)], stacked: true },
+        ];
+        assert_eq!(entry_at(&mix, 0.4).0.len(), 1);
+        let near = entry_at(&mix, 1.8);
+        assert_eq!(near.0.len(), 2);
+        assert!(near.1);
     }
 }

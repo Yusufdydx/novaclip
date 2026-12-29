@@ -392,7 +392,7 @@ async fn create_task(
     let reframe_frame_skip = req.reframe_frame_skip.unwrap_or(1).clamp(1, 10);
     let reframe_layout = req.reframe_layout.clone().unwrap_or_else(|| "single".into());
     let reframe_layout = match reframe_layout.as_str() {
-        "split" | "auto" => reframe_layout,
+        "split" | "auto" | "split_tb" | "auto_tb" => reframe_layout,
         _ => "single".to_string(),
     };
     let speaker_active_switch = if req.speaker_active_switch.unwrap_or(false) { 1i32 } else { 0i32 };
@@ -1344,6 +1344,7 @@ async fn ai_prompt_handler(
     let reframe_preset = params["reframe_preset"].as_str().unwrap_or("talking_head");
     let reframe_layout = match params["reframe_layout"].as_str().unwrap_or("single") {
         "split" | "auto" => "split",
+        "split_tb" | "auto_tb" => "split_tb",
         _ => "single",
     };
     let speaker_active_switch = if params["speaker_active_switch"].as_bool().unwrap_or(false) { 1i32 } else { 0i32 };

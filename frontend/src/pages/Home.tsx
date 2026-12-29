@@ -699,9 +699,11 @@ export default function Home() {
                         {autoVerticalReframe && aspectRatio === "9:16" && (
                           <div style={{ marginTop: "0.85rem", padding: "0.75rem", borderRadius: "10px", background: "#0d0d11", border: "1px solid rgba(255,255,255,0.08)" }}>
                             <span style={{ display: "block", fontSize: "0.72rem", color: "#aaa", marginBottom: "0.45rem", fontWeight: 700, textAlign: "center" }}>Camera Mode</span>
-                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "0.35rem" }}>
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr 1fr", gap: "0.35rem" }}>
                               {([
                                 { id: "single", label: "Single" },
+                                { id: "split_tb", label: "Stacked Top/Bottom" },
+                                { id: "auto_tb", label: "Auto Stacked" },
                                 { id: "split", label: "Split Screen" },
                                 { id: "auto", label: "Auto" },
                               ] as const).map(m => (

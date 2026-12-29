@@ -533,12 +533,14 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--layout",
-        choices=["single", "split", "auto"],
+        choices=["single", "split", "auto", "split_tb", "auto_tb"],
         default="single",
         help=(
             "Camera layout: 'single' tracks one subject, 'split' renders two "
             "side-by-side panes each tracking one person, 'auto' chooses per "
-            "frame based on whether two people are present."
+            "frame based on whether two people are present. 'split_tb' stacks "
+            "the two panes top/bottom (full-width 1080x960 panes in 9:16), "
+            "'auto_tb' switches between single and stacked."
         ),
     )
     parser.add_argument(
@@ -2025,7 +2027,13 @@ def process_video(args: argparse.Namespace) -> None:
         pane_left_key: Optional[tuple[Optional[int], int]] = None
         pane_right_key: Optional[tuple[Optional[int], int]] = None
         auto_split_frames = 0
-        use_split = args.layout == "split"
+        # P11: stacked top/bottom panes for 9:16 output (full-width panes).
+        split_kind = "tb" if args.layout in ("split_tb", "auto_tb") else "side"
+        if split_kind == "tb":
+            pane_base_w, pane_base_h = compute_base_crop(frame_w, frame_h, 9, 8)
+        else:
+            pane_base_w, pane_base_h = base_crop_w, base_crop_h
+        use_split = args.layout in ("split", "split_tb")
 
         stats = {
             "frames_processed": 0,
@@ -2100,9 +2108,9 @@ def process_video(args: argparse.Namespace) -> None:
                 args.switch_score_threshold,
             )
             pair = None
-            if args.layout in ("split", "auto"):
+            if args.layout in ("split", "auto", "split_tb", "auto_tb"):
                 pane_pair = assign_panes(candidates, pane_left_key, pane_right_key)
-                if args.layout == "split":
+                if args.layout in ("split", "split_tb"):
                     use_split = pane_pair is not None
                 else:
                     if pane_pair is not None:
@@ -2155,8 +2163,8 @@ def process_video(args: argparse.Namespace) -> None:
 
                 left_obs = build_single_subject_observation(
                     subject=left_cand,
-                    base_crop_w=base_crop_w,
-                    base_crop_h=base_crop_h,
+                    base_crop_w=pane_base_w,
+                    base_crop_h=pane_base_h,
                     frame_w=frame_w,
                     frame_h=frame_h,
                     min_zoom=args.min_zoom,
@@ -2166,15 +2174,15 @@ def process_video(args: argparse.Namespace) -> None:
                     left_state,
                     left_obs,
                     args,
-                    base_crop_w,
-                    base_crop_h,
+                    pane_base_w,
+                    pane_base_h,
                     frame_w,
                     frame_h,
                     x_min=0.0,
-                    x_max=frame_w / 2,
+                    x_max=frame_w / 2 if split_kind == "side" else float(frame_w),
                 )
                 crop_w, crop_h = current_crop_size(
-                    base_crop_w, base_crop_h, left_state.zoom, frame_w, frame_h
+                    pane_base_w, pane_base_h, left_state.zoom, frame_w, frame_h
                 )
                 left_crop, left_rect = crop_frame(
                     frame,
@@ -2186,13 +2194,18 @@ def process_video(args: argparse.Namespace) -> None:
                 divider_w = 0
                 if args.split_divider:
                     divider_w = max(1, args.output_width // 540)
-                pane_w = max(1, (args.output_width - divider_w) // 2)
-                left_pane = resize_cover(left_crop, pane_w, args.output_height)
+                if split_kind == "tb":
+                    # Stacked panes: full-width 1080x960 top/bottom in 9:16.
+                    pane_h = max(1, (args.output_height - divider_w) // 2)
+                    left_pane = resize_cover(left_crop, args.output_width, pane_h)
+                else:
+                    pane_w = max(1, (args.output_width - divider_w) // 2)
+                    left_pane = resize_cover(left_crop, pane_w, args.output_height)
 
                 right_obs = build_single_subject_observation(
                     subject=right_cand,
-                    base_crop_w=base_crop_w,
-                    base_crop_h=base_crop_h,
+                    base_crop_w=pane_base_w,
+                    base_crop_h=pane_base_h,
                     frame_w=frame_w,
                     frame_h=frame_h,
                     min_zoom=args.min_zoom,
@@ -2202,15 +2215,15 @@ def process_video(args: argparse.Namespace) -> None:
                     right_state,
                     right_obs,
                     args,
-                    base_crop_w,
-                    base_crop_h,
+                    pane_base_w,
+                    pane_base_h,
                     frame_w,
                     frame_h,
-                    x_min=frame_w / 2,
+                    x_min=frame_w / 2 if split_kind == "side" else 0.0,
                     x_max=float(frame_w),
                 )
                 crop_w, crop_h = current_crop_size(
-                    base_crop_w, base_crop_h, right_state.zoom, frame_w, frame_h
+                    pane_base_w, pane_base_h, right_state.zoom, frame_w, frame_h
                 )
                 right_crop, right_rect = crop_frame(
                     frame,
@@ -2219,15 +2232,24 @@ def process_video(args: argparse.Namespace) -> None:
                     crop_w,
                     crop_h,
                 )
-                right_pane = resize_cover(right_crop, pane_w, args.output_height)
-
-                if divider_w > 0:
-                    divider = np.zeros(
-                        (args.output_height, divider_w, 3), dtype=np.uint8
-                    )
-                    clean_out = np.hstack([left_pane, divider, right_pane])
+                if split_kind == "tb":
+                    right_pane = resize_cover(right_crop, args.output_width, pane_h)
+                    if divider_w > 0:
+                        divider = np.zeros(
+                            (divider_w, args.output_width, 3), dtype=np.uint8
+                        )
+                        clean_out = np.vstack([left_pane, divider, right_pane])
+                    else:
+                        clean_out = np.vstack([left_pane, right_pane])
                 else:
-                    clean_out = np.hstack([left_pane, right_pane])
+                    right_pane = resize_cover(right_crop, pane_w, args.output_height)
+                    if divider_w > 0:
+                        divider = np.zeros(
+                            (args.output_height, divider_w, 3), dtype=np.uint8
+                        )
+                        clean_out = np.hstack([left_pane, divider, right_pane])
+                    else:
+                        clean_out = np.hstack([left_pane, right_pane])
 
                 if clean_out.shape[1] != args.output_width:
                     clean_out = cv2.resize(
@@ -2393,7 +2415,8 @@ def process_video(args: argparse.Namespace) -> None:
                 if args.tracks_out:
                     def _rect(r):
                         return [round(r[0] / frame_w, 5), round(r[1] / frame_h, 5), round((r[2] - r[0]) / frame_w, 5), round((r[3] - r[1]) / frame_h, 5)]
-                    tracks.append({"f": frame_idx, "t": round((frame_idx - 1) / fps, 3), "split": [_rect(left_rect), _rect(right_rect)]})
+                    _skey = "split_tb" if split_kind == "tb" else "split"
+                    tracks.append({"f": frame_idx, "t": round((frame_idx - 1) / fps, 3), _skey: [_rect(left_rect), _rect(right_rect)]})
                 if writer is not None:
                     writer.write(clean_out)
                 if debug_writer is not None:
@@ -2471,6 +2494,7 @@ def process_video(args: argparse.Namespace) -> None:
                 "duration": (total_frames / fps) if fps else 0,
                 "preset": args.preset,
                 "layout": args.layout,
+                "frames_with_subject": stats["frames_with_subject"],
                 "frames": tracks,
             }
             Path(args.tracks_out).write_text(json.dumps(tracks_payload), encoding="utf-8")

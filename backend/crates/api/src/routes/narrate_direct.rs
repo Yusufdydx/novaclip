@@ -19,6 +19,7 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/correction", post(submit_correction))
         .route("/narrate-direct/jobs/{id}/frame", get(evidence_frame))
         .route("/narrate-direct/jobs/{id}/segment-bundle", get(segment_bundle))
+        .route("/narrate-direct/jobs/{id}/job-bundle", get(job_bundle))
 }
 
 #[derive(Deserialize)]
@@ -30,6 +31,7 @@ struct CreateJobRequest {
     source_quality: Option<String>,
     aspect_ratio: Option<String>,
     crop_position: Option<String>,
+    layout: Option<String>,
     add_subtitles: Option<bool>,
     caption_template: Option<String>,
     font_family: Option<String>,
@@ -69,6 +71,13 @@ async fn create_job(
         Some("ai") => "ai",
         Some("colab") => "colab",
         _ => "center",
+    };
+    let layout = match req.layout.as_deref() {
+        Some("split") => "split",
+        Some("split_tb") => "split_tb",
+        Some("auto") => "auto",
+        Some("auto_tb") => "auto_tb",
+        _ => "single",
     };
     let source_quality = match req.source_quality.as_deref() {
         Some("720") => "720",
@@ -118,7 +127,7 @@ async fn create_job(
     .bind(0)
     .bind("")
     .bind(1)
-    .bind("")
+    .bind(layout)
     .bind(0)
     .bind(0)
     .bind("none")
@@ -457,6 +466,167 @@ async fn segment_bundle(
     let disp = HeaderValue::try_from(format!("attachment; filename=\"{}-colab-bundle.zip\"", label))
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"colab-bundle.zip\""));
     Ok(([(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/zip")), (axum::http::header::CONTENT_DISPOSITION, disp)], axum::body::Body::from(bytes)))
+}
+
+/// P12: whole-job Colab bundle — every evidence span + every composed
+/// narration visual in one zip; the notebook loops all files and returns
+/// one multi-tracking JSON to import in the review.
+async fn job_bundle(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    use axum::http::HeaderValue;
+    use std::io::Write as _;
+    let (_status, source_path_opt, _vo, _ss, _sa, _sp, _def, _m, edl_json, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let source_path = source_path_opt
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Source video no longer available on server"}))))?;
+    let edl: Value = serde_json::from_str(edl_json.as_deref().unwrap_or("{}")).unwrap_or(json!({}));
+    let segments = edl["segments"].as_array().cloned().unwrap_or_default();
+    let temp_dir = std::path::PathBuf::from(std::env::var("TEMP_DIR").unwrap_or_else(|_| "temp".into()));
+    let short = &id[..8.min(id.len())];
+    let (src_w, src_h) = novaclip_worker::pipeline::edit::probe_size(&source_path).await.unwrap_or((0, 0));
+    let (preset, layout, skip, aspect): (String, String, i32, String) = sqlx::query_as(
+        "SELECT reframe_preset, reframe_layout, reframe_frame_skip, aspect_ratio FROM tasks WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or_else(|_| ("talking_head".into(), "single".into(), 1, "9:16".into()));
+
+    let extract = |cache: &std::path::Path, ss: f64, se: f64| {
+        let source_path = source_path.clone();
+        let cache = cache.to_path_buf();
+        async move {
+            if cache.exists() { return Ok::<(), (StatusCode, Json<Value>)>(()); }
+            let dur = (se - ss).max(0.1);
+            let status = tokio::process::Command::new("ffmpeg")
+                .args(["-y", "-ss", &format!("{:.3}", ss), "-i", &source_path,
+                       "-t", &format!("{:.3}", dur), "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                       "-c:a", "aac", "-b:a", "128k", cache.to_str().unwrap_or_default()])
+                .status().await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Segment extract failed: {}", e)}))))?;
+            if !status.success() {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Segment extract failed"}))));
+            }
+            Ok(())
+        }
+    };
+
+    let mut manifest_segments: Vec<Value> = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut narr_ord = 0usize;
+    for seg in &segments {
+        match seg["type"].as_str().unwrap_or("") {
+            "evidence" => {
+                let ii = seg["instruction_index"].as_u64().unwrap_or(0) as usize;
+                let ss = seg["source_start"].as_f64().unwrap_or(0.0);
+                let se = seg["source_end"].as_f64().unwrap_or(ss);
+                let cache = temp_dir.join(format!("colab-direct-{}-ev{}.mp4", short, ii));
+                extract(&cache, ss, se).await?;
+                let bytes = tokio::fs::read(&cache).await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+                let fname = format!("segments/evidence-{:02}.mp4", ii + 1);
+                manifest_segments.push(json!({
+                    "id": format!("evidence-{}", ii + 1),
+                    "kind": "evidence",
+                    "instruction_index": ii,
+                    "label": format!("direct-moment-{}", ii + 1),
+                    "file": fname,
+                    "start_sec": ss, "end_sec": se, "duration_sec": (se - ss).max(0.1),
+                    "width": src_w, "height": src_h,
+                }));
+                files.push((manifest_segments.last().unwrap()["file"].as_str().unwrap().to_string(), bytes));
+            }
+            "narration" => {
+                narr_ord += 1;
+                let slices = seg["slices"].as_array().cloned().unwrap_or_default();
+                let cache = temp_dir.join(format!("colab-direct-{}-narr{}.mp4", short, narr_ord));
+                if !cache.exists() {
+                    if slices.len() <= 1 {
+                        let ss = slices.first().map(|s| s["source_start"].as_f64().unwrap_or(0.0)).unwrap_or(0.0);
+                        let se = slices.first().map(|s| s["source_end"].as_f64().unwrap_or(ss)).unwrap_or(ss);
+                        extract(&cache, ss, se).await?;
+                    } else {
+                        // Compose the narration visual exactly as render does
+                        // (slices in order), uncropped + silent.
+                        let mut args: Vec<String> = vec!["-y".into()];
+                        let mut graph = String::new();
+                        for (j, sl) in slices.iter().enumerate() {
+                            let ss = sl["source_start"].as_f64().unwrap_or(0.0);
+                            let se = sl["source_end"].as_f64().unwrap_or(ss);
+                            args.extend(["-ss".into(), format!("{:.3}", ss), "-i".into(), source_path.clone(), "-t".into(), format!("{:.3}", (se - ss).max(0.1))]);
+                            graph.push_str(&format!("[{}:v]", j));
+                        }
+                        graph.push_str(&format!("concat=n={}:v=1:a=0,format=yuv420p[v]", slices.len()));
+                        args.extend(["-filter_complex".into(), graph, "-map".into(), "[v]".into(), "-an".into(),
+                                     "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(), "-pix_fmt".into(), "yuv420p".into(),
+                                     cache.to_str().unwrap_or_default().to_string()]);
+                        let status = tokio::process::Command::new("ffmpeg").args(&args).status().await
+                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Narration visual compose failed: {}", e)}))))?;
+                        if !status.success() {
+                            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Narration visual compose failed"}))));
+                        }
+                    }
+                }
+                let bytes = tokio::fs::read(&cache).await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+                let total_dur: f64 = slices.iter().map(|s| (s["source_end"].as_f64().unwrap_or(0.0) - s["source_start"].as_f64().unwrap_or(0.0)).max(0.0)).sum();
+                let fname = format!("segments/narration-{:02}.mp4", narr_ord);
+                manifest_segments.push(json!({
+                    "id": format!("narration-{}", narr_ord),
+                    "kind": "narration",
+                    "narration_index": narr_ord - 1,
+                    "label": format!("direct-narration-{}", narr_ord),
+                    "file": fname,
+                    "duration_sec": total_dur,
+                    "width": src_w, "height": src_h,
+                    "slices": slices,
+                }));
+                files.push((manifest_segments.last().unwrap()["file"].as_str().unwrap().to_string(), bytes));
+            }
+            _ => {}
+        }
+    }
+
+    let manifest = json!({
+        "kind": "novaclip_colab_job_bundle",
+        "version": 1,
+        "task_id": id,
+        "width": src_w, "height": src_h,
+        "aspect_ratio": aspect,
+        "preset": preset,
+        "layout": layout,
+        "speaker_aware": false,
+        "frame_skip": skip.max(1),
+        "segments": manifest_segments,
+    });
+    let commands = format!(
+        "# NovaClip job bundle — run these in Colab after unzipping the bundle to /content/bundle\n\
+         !pip install -q ultralytics opencv-python-headless scenedetect mediapipe\n\
+         !mkdir -p /content/novaclip_reframe && curl -sL -o /content/novaclip_reframe/auto_reframe.py https://raw.githubusercontent.com/Yusufdydx/novaclip/diet/backend/novaclip_reframe/novaclip_reframe/auto_reframe.py && curl -sL -o /content/novaclip_reframe/yolo11n-seg.pt https://raw.githubusercontent.com/Yusufdydx/novaclip/diet/backend/novaclip_reframe/yolo11n-seg.pt\n\
+         !cd /content/novaclip_reframe && for f in /content/bundle/segments/*.mp4; do n=$(basename \"$f\" .mp4); python auto_reframe.py \"$f\" /content/tracked_unused.mp4 --seg-model yolo11n-seg.pt --preset {preset} --layout {layout} --video-encoder libx264 --tracking-only --tracks-out \"/content/tracks/$n.json\"; done\n\
+         # Easiest: use tools/colab_reframe.ipynb — it reads manifest.json, loops all segments,\n\
+         # and downloads one tracking_multi.json to import back here.\n"
+    );
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let add = |zw: &mut zip::ZipWriter<&mut std::io::Cursor<Vec<u8>>>, name: &str, bytes: &[u8]| -> Result<(), (StatusCode, Json<Value>)> {
+            zw.start_file(name, opts).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+            zw.write_all(bytes).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+            Ok(())
+        };
+        add(&mut zw, "manifest.json", manifest.to_string().as_bytes())?;
+        add(&mut zw, "commands.txt", commands.as_bytes())?;
+        for (name, bytes) in &files {
+            add(&mut zw, name, bytes)?;
+        }
+        zw.finish().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    }
+    let disp = HeaderValue::try_from(format!("attachment; filename=\"{}-job-colab-bundle.zip\"", short))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"job-colab-bundle.zip\""));
+    Ok(([(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/zip")), (axum::http::header::CONTENT_DISPOSITION, disp)], axum::body::Body::from(buf.into_inner())))
 }
 
 async fn retry_plan(

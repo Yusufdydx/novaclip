@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use novaclip_db::DbPool;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{build_crop_filter, render_keyframed_video, render_tracked_video, resolve_crop_position, slugify_title, TrackRect};
+use crate::pipeline::clip::{build_crop_filter, parse_track_entries, render_keyframed_video, render_tracked_video, resolve_crop_position, slugify_title};
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{
     download_youtube, extract_audio, get_video_duration, resolve_upload_path,
@@ -1287,7 +1287,11 @@ instruction_index: Some(ii),
         let slices_json: Vec<Value> = seg_slices.get(ni).cloned().unwrap_or_default().iter()
             .map(|s| json!({"source_start": s.source_start, "source_end": s.source_end, "zone": s.zone, "sweep": s.sweep}))
             .collect();
-        segments.push(json!({"type": "narration", "vo_start": vs, "vo_end": ve, "final_start": cursor, "slices": slices_json}));
+        let mut narr_seg = json!({"type": "narration", "vo_start": vs, "vo_end": ve, "final_start": cursor, "slices": slices_json});
+        if cfg.crop_position == "colab" {
+            narr_seg["tracking_pending"] = json!(true);
+        }
+        segments.push(narr_seg);
         // VO caption words with script-aligned text where word counts match
         // 1:1 (timestamps always from audio — plan D7); evidence words below
         // come from the separate source transcript (merged track, plan §10).
@@ -1626,17 +1630,35 @@ async fn render_direct(
                 let dur = (ve - vs).max(0.1);
                 let slices = seg["slices"].as_array().cloned().unwrap_or_default();
                 let vf = crop_vf(&cfg.aspect_ratio, &resolve_crop_position(&cfg.crop_position, i), out_w, out_h);
+                // P12: optional imported tracking for narration visuals. Rects
+                // are relative to the composed segment timeline; each slice
+                // re-renders tracked from its own source range with its
+                // sub-range of entries (t shifted by the slice offset).
+                let narr_entries = seg["tracking_rects"].as_array()
+                    .map(|arr| parse_track_entries(arr))
+                    .unwrap_or_default();
                 let mut parts: Vec<PathBuf> = Vec::new();
+                let mut slice_offset = 0.0f64;
                 for (j, sl) in slices.iter().enumerate() {
                     let ss = sl["source_start"].as_f64().unwrap_or(0.0);
                     let se = sl["source_end"].as_f64().unwrap_or(ss);
                     let part = output_dir.join(format!("{}-seg{:02}-slice{:03}.mp4", slug, i + 1, j));
-                    run_ffmpeg(&[
-                        "-y".into(), "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
-                        "-t".into(), (se - ss).to_string(), "-vf".into(), vf.clone(), "-an".into(),
-                        "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(), "-pix_fmt".into(), "yuv420p".into(),
-                        part.to_str().context("bad path")?.to_string(),
-                    ]).await?;
+                    let sub: Vec<crate::pipeline::clip::TrackEntry> = narr_entries.iter()
+                        .filter(|e| e.t >= slice_offset && e.t < slice_offset + (se - ss).max(0.1))
+                        .map(|e| crate::pipeline::clip::TrackEntry { t: e.t - slice_offset, rects: e.rects.clone(), stacked: e.stacked })
+                        .collect();
+                    if !sub.is_empty() {
+                        let joined = render_tracked_video(&source_path, output_dir, &format!("{}-seg{:02}-slice{:03}-tk", slug, i + 1, j), ss, se, &cfg.aspect_ratio, &sub, src_w, src_h).await?;
+                        tokio::fs::rename(&joined, &part).await?;
+                    } else {
+                        run_ffmpeg(&[
+                            "-y".into(), "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
+                            "-t".into(), (se - ss).to_string(), "-vf".into(), vf.clone(), "-an".into(),
+                            "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(), "-pix_fmt".into(), "yuv420p".into(),
+                            part.to_str().context("bad path")?.to_string(),
+                        ]).await?;
+                    }
+                    slice_offset += (se - ss).max(0.0);
                     parts.push(part);
                 }
                 let visual_path = if parts.len() == 1 {
@@ -1680,15 +1702,9 @@ async fn render_direct(
                 let kfs: Vec<(f64, f64)> = seg["crop_keyframes"].as_array()
                     .map(|arr| arr.iter().filter_map(|k| Some((k["t"].as_f64()?, k["x_frac"].as_f64()?.clamp(0.0, 1.0)))).collect())
                     .unwrap_or_default();
-                // P10: imported Colab tracking rects take precedence.
-                let trects: Vec<TrackRect> = seg["tracking_rects"].as_array()
-                    .map(|arr| arr.iter().filter_map(|r| Some(TrackRect {
-                        t: r["t"].as_f64()?,
-                        x: r["x"].as_f64()?.clamp(0.0, 1.0),
-                        y: r["y"].as_f64()?.clamp(0.0, 1.0),
-                        w: r["w"].as_f64()?.clamp(0.01, 1.0),
-                        h: r["h"].as_f64()?.clamp(0.01, 1.0),
-                    })).collect())
+                // P10/P11: imported Colab tracking entries take precedence.
+                let trects = seg["tracking_rects"].as_array()
+                    .map(|arr| parse_track_entries(arr))
                     .unwrap_or_default();
                 if !trects.is_empty() {
                     let prefix = format!("{}-seg{:02}-evtk", slug, i + 1);

@@ -66,6 +66,7 @@ export default function Narrate() {
   const [dQuality, setDQuality] = useState("1080");
   const [dAspect, setDAspect] = useState("9:16");
   const [dCrop, setDCrop] = useState("colab");
+  const [dLayout, setDLayout] = useState("single");
   const [dSubtitles, setDSubtitles] = useState(true);
   const [dVoRef, setDVoRef] = useState("");
   const [dVoName, setDVoName] = useState("");
@@ -310,6 +311,7 @@ export default function Narrate() {
           source_quality: dQuality,
           aspect_ratio: dAspect,
           crop_position: dCrop,
+          layout: dLayout,
           add_subtitles: dSubtitles,
           caption_template: "default",
           caption_pos_x: 0.5,
@@ -730,6 +732,10 @@ export default function Narrate() {
               <select value={dCrop} onChange={(e) => setDCrop(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
                 <option value="colab">AI Tracking (Colab)</option><option value="ai">AI Screenshot</option><option value="auto">Auto (rotate L/C/R)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
               </select>
+              <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Layout</label>
+              <select value={dLayout} onChange={(e) => setDLayout(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
+                <option value="single">Single</option><option value="split_tb">Stacked Top/Bottom</option><option value="auto_tb">Auto Stacked</option><option value="split">Split Screen</option><option value="auto">Auto</option>
+              </select>
               <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.78rem", color: "#aaa", fontWeight: 700, cursor: "pointer" }}>
                 <input type="checkbox" checked={dSubtitles} onChange={(e) => setDSubtitles(e.target.checked)} style={{ accentColor: "var(--accent)" }} /> Burn subtitles (yours + source, merged)
               </label>
@@ -891,9 +897,46 @@ export default function Narrate() {
                   />
                 );
               })()}
-              <button type="button" onClick={renderDirect} disabled={!!dBusy} className="btn btn-primary" style={{ marginTop: "1rem", background: "var(--accent)", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
-                <Mic size={16} /> {dBusy || "Save edits & render Direct video"}
-              </button>
+              <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginTop: "1rem" }}>
+                <a href={`${API_BASE}/narrate-direct/jobs/${dJobId}/job-bundle`} title="All evidence + narration segments with manifest and commands for Google Colab" style={{ color: "#a78bfa", fontSize: "0.78rem", fontWeight: 700, textDecoration: "none" }}>Download job bundle (Colab)</a>
+                <label title="Upload tracking_multi.json from Colab — applies to all moments + narration visuals" style={{ color: "#a78bfa", fontSize: "0.78rem", fontWeight: 700, cursor: "pointer" }}>
+                  Import job tracking
+                  <input type="file" accept=".json,application/json" hidden onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = "";
+                    if (!f) return;
+                    f.text().then((txt) => {
+                      try {
+                        const multi = JSON.parse(txt);
+                        const segs = multi.segments || {};
+                        setDPlan((p: any) => {
+                          if (!p) return p;
+                          let narrOrd = 0;
+                          const segments = p.edl.segments.map((x: any) => {
+                            if (x.type === "evidence") {
+                              const t = segs[`evidence-${x.instruction_index + 1}`];
+                              return t?.frames ? { ...x, tracking_rects: t.frames, tracking_pending: false } : x;
+                            }
+                            if (x.type === "narration") {
+                              narrOrd += 1;
+                              const t = segs[`narration-${narrOrd}`];
+                              return t?.frames ? { ...x, tracking_rects: t.frames, tracking_pending: false } : x;
+                            }
+                            return x;
+                          });
+                          return { ...p, edl: { ...p.edl, segments } };
+                        });
+                        toast.success("Job tracking imported — saved with Save edits & render");
+                      } catch (err: any) {
+                        toast.error(err.message || "Invalid tracking JSON");
+                      }
+                    });
+                  }} />
+                </label>
+                <button type="button" onClick={renderDirect} disabled={!!dBusy} className="btn btn-primary" style={{ background: "var(--accent)", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                  <Mic size={16} /> {dBusy || "Save edits & render Direct video"}
+                </button>
+              </div>
             </div>
           )}
 

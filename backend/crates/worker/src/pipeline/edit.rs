@@ -8,7 +8,7 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::pipeline::caption::{burn_captions, get_caption_style};
-use crate::pipeline::clip::{extract_clip, render_keyframed_video, render_tracked_video, TrackRect};
+use crate::pipeline::clip::{extract_clip, parse_track_entries, render_keyframed_video, render_tracked_video};
 use crate::pipeline::dedup::timestamp_to_seconds;
 use crate::pipeline::crop::output_dimensions;
 use crate::pipeline::download::{extract_video_id, resolve_upload_path};
@@ -328,26 +328,12 @@ pub async fn import_tracking(
     clip: &GeneratedClip,
     tracking: &serde_json::Value,
 ) -> Result<String> {
-    // Parse + validate rects (single-layout only in v1).
+    // Parse + validate entries (single and split/split_tb layouts, P11).
     let frames = tracking
         .get("frames")
         .and_then(|f| f.as_array())
         .context("tracking JSON missing frames array")?;
-    if frames.iter().any(|f| f.get("split").is_some()) {
-        bail!("Split-screen tracking is not supported by import yet — re-run in Colab with layout single");
-    }
-    let mut rects: Vec<TrackRect> = frames
-        .iter()
-        .filter_map(|f| {
-            Some(TrackRect {
-                t: f["t"].as_f64()?,
-                x: f["x"].as_f64()?.clamp(0.0, 1.0),
-                y: f["y"].as_f64()?.clamp(0.0, 1.0),
-                w: f["w"].as_f64()?.clamp(0.01, 1.0),
-                h: f["h"].as_f64()?.clamp(0.01, 1.0),
-            })
-        })
-        .collect();
+    let mut rects = parse_track_entries(frames);
     if rects.len() < 2 {
         bail!("tracking JSON has too few frames");
     }
@@ -367,6 +353,22 @@ pub async fn import_tracking(
     if let (Some(tw), Some(th)) = (tracking["width"].as_u64(), tracking["height"].as_u64()) {
         if (tw as i64 - src_w as i64).abs() > 4 || (th as i64 - src_h as i64).abs() > 4 {
             bail!("tracking frame {}x{} does not match clip source {}x{} — wrong segment", tw, th, src_w, src_h);
+        }
+    }
+
+    // P12b: essentially no subject seen — tracking rects are noise; fall back
+    // to a static centered base crop instead of importing jitter.
+    let mut rects = rects;
+    if let Some(fws) = tracking["frames_with_subject"].as_u64() {
+        let total = tracking["frames"].as_array().map(|a| a.len() as u64).unwrap_or(0);
+        if total > 0 && (fws as f64 / total as f64) < 0.2 {
+            let cw = crate::pipeline::ai_crop::crop_width_frac(&task.aspect_ratio, src_w, src_h);
+            let centered = (0.5 - cw / 2.0).max(0.0);
+            rects = vec![
+                crate::pipeline::clip::TrackEntry { t: 0.0, rects: vec![(centered, 0.0, cw, 1.0)], stacked: false },
+                crate::pipeline::clip::TrackEntry { t: clip.duration, rects: vec![(centered, 0.0, cw, 1.0)], stacked: false },
+            ];
+            tracing::warn!("import_tracking: subject in only {} of {} frames — static centered fallback", fws, total);
         }
     }
 
