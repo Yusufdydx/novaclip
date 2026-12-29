@@ -1097,8 +1097,11 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
               <div style={{ marginTop: "1.25rem", background: "#101016", border: "1px solid rgba(167,139,250,0.35)", borderRadius: "10px", padding: "0.9rem 1rem" }}>
                 <div style={{ fontSize: "0.9rem", fontWeight: 800, color: "#fff" }}>Google Colab tracking</div>
                 <div style={{ fontSize: "0.78rem", color: "#aaa", marginTop: "0.3rem", lineHeight: 1.5 }}>
-                  <b style={{ color: "#ddd" }}>Drive way (no data through your connection):</b> 1) Export to Drive → 2) In Colab, paste the snippet below, run the notebook cells → 3) Import tracking from Drive.
-                  <br /><b style={{ color: "#ddd" }}>Classic way:</b> download the job bundle, run it in Colab, upload the JSON back. Both end at “Save edits &amp; render”.
+                  <b style={{ color: "#ddd" }}>Drive way (recommended — nothing passes through your connection):</b>
+                  <br />1) Click <b style={{ color: "#ddd" }}>Export to Google Drive</b> below — the job bundle is uploaded to <span style={{ color: "#c4b5fd" }}>MyDrive/NovaClip/exports/&lt;job&gt;/</span>.
+                  <br />2) Open the <b style={{ color: "#ddd" }}>Colab notebook</b> (GitHub button below → “Open in Colab”) and run its cells top to bottom — it mounts Drive, finds this job’s bundle, tracks every segment on Colab’s GPU/CPU, and saves <span style={{ color: "#c4b5fd" }}>tracking_multi.json</span> back into the same Drive folder. (The paste-in snippet below does the same job if you prefer a fresh Colab.)
+                  <br />3) Come back here and click <b style={{ color: "#ddd" }}>Import tracking from Drive</b>.
+                  <br /><b style={{ color: "#ddd" }}>Classic way:</b> download the job bundle instead, run the same notebook on it in Colab, then upload the tracking JSON here. Both ways finish with “Save edits &amp; render” below.
                 </div>
                 <div style={{ marginTop: "0.6rem" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.3rem" }}>
@@ -1116,6 +1119,9 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                     {driveBusy === "import" ? <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> : null}
                     {driveBusy === "import" ? "Importing…" : "Import tracking from Drive"}
                   </button>
+                  <a href="https://github.com/Yusufdydx/novaclip/blob/diet/tools/colab_reframe.ipynb" target="_blank" rel="noreferrer" title="NovaClip's Colab tracking notebook on GitHub — open it, then 'Open in Colab' and run the cells" className="btn btn-ghost btn-sm" style={{ color: "#a78bfa", fontWeight: 700, minHeight: "42px", padding: "0.65rem 1.1rem", display: "inline-flex", alignItems: "center", gap: "0.5rem", textDecoration: "none" }}>
+                    Colab notebook on GitHub ↗
+                  </a>
                 </div>
                 <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", marginTop: "0.6rem", alignItems: "center" }}>
                   <a href={`${API_BASE}/narrate-direct/jobs/${dJobId}/job-bundle`} title="All evidence + narration segments with manifest and commands for Google Colab" className="btn btn-ghost btn-sm" style={{ color: "#a78bfa", fontWeight: 700, minHeight: "38px", display: "inline-flex", alignItems: "center", padding: "0.5rem 0.9rem", textDecoration: "none" }}>Download job bundle (Colab)</a>
