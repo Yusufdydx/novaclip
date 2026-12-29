@@ -425,7 +425,7 @@ async fn segment_bundle(
     if !cache.exists() {
         let status = tokio::process::Command::new("ffmpeg")
             .args(["-y", "-ss", &format!("{:.3}", ss), "-i", &source_path,
-                   "-t", &format!("{:.3}", dur), "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                   "-t", &format!("{:.3}", dur), "-vf", "scale=-2:720:flags=lanczos", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
                    "-c:a", "aac", "-b:a", "128k", cache.to_str().unwrap_or_default()])
             .status().await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Segment extract failed: {}", e)}))))?;
@@ -453,8 +453,8 @@ async fn segment_bundle(
         "start_sec": ss,
         "end_sec": se,
         "duration_sec": dur,
-        "width": src_w,
-        "height": src_h,
+        "width": if src_h > 0 { ((src_w as f64 * 720.0 / src_h as f64 / 2.0).round() * 2.0) as u32 } else { src_w },
+        "height": if src_h > 0 { 720 } else { src_h },
         "aspect_ratio": aspect,
         "preset": preset,
         "layout": layout,
@@ -501,7 +501,7 @@ async fn job_bundle(
             let dur = (se - ss).max(0.1);
             let status = tokio::process::Command::new("ffmpeg")
                 .args(["-y", "-ss", &format!("{:.3}", ss), "-i", &source_path,
-                       "-t", &format!("{:.3}", dur), "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                       "-t", &format!("{:.3}", dur), "-vf", "scale=-2:720:flags=lanczos", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
                        "-c:a", "aac", "-b:a", "128k", cache.to_str().unwrap_or_default()])
                 .status().await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Segment extract failed: {}", e)}))))?;
@@ -533,7 +533,8 @@ async fn job_bundle(
                     "label": format!("direct-moment-{}", ii + 1),
                     "file": fname,
                     "start_sec": ss, "end_sec": se, "duration_sec": (se - ss).max(0.1),
-                    "width": src_w, "height": src_h,
+                    "width": if src_h > 0 { ((src_w as f64 * 720.0 / src_h as f64 / 2.0).round() * 2.0) as u32 } else { src_w },
+                    "height": if src_h > 0 { 720 } else { src_h },
                 }));
                 files.push((manifest_segments.last().unwrap()["file"].as_str().unwrap().to_string(), bytes));
             }
