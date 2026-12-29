@@ -41,8 +41,11 @@ export const api = {
     return r.json();
   },
 
-  async deleteTask(id: string, mode: "output" | "full" = "full") {
-    const r = await fetch(`${API_BASE}/tasks/${id}?mode=${mode}`, { method: "DELETE" });
+  async deleteTask(id: string, sel?: { output: boolean; source: boolean; row: boolean }) {
+    const qs = sel
+      ? `?mode=custom&out=${sel.output ? 1 : 0}&src=${sel.source ? 1 : 0}&row=${sel.row ? 1 : 0}`
+      : `?mode=full`;
+    const r = await fetch(`${API_BASE}/tasks/${id}${qs}`, { method: "DELETE" });
     const d = await r.json().catch(() => ({} as any));
     if (!r.ok) throw new Error((d as any).error || "Delete failed");
     return d;

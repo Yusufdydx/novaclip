@@ -1122,6 +1122,10 @@ async fn task_storage(
     let (_url, _type, resolved, exists, size, shared) =
         task_source_info(&state, &id_str).await?;
     let (output_size, _) = output_files_and_size(&state, &id_str).await;
+    let clip_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM generated_clips WHERE task_id = ?")
+        .bind(&id_str).fetch_one(&state.db).await.unwrap_or(0);
+    let has_plan: bool = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM narrate_direct_plans WHERE task_id = ?")
+        .bind(&id_str).fetch_one(&state.db).await.map(|n| n > 0).unwrap_or(false);
     Ok(Json(json!({
         "task_id": id_str,
         "source_exists": exists,
@@ -1129,12 +1133,18 @@ async fn task_storage(
         "source_shared_count": shared,
         "source_path": resolved.main.map(|p| p.to_string_lossy().to_string()),
         "output_size_bytes": output_size,
+        "clip_count": clip_count,
+        "has_output": output_size > 0 || clip_count > 0,
+        "has_plan": has_plan,
     })))
 }
 
 #[derive(Deserialize)]
 struct DeleteQuery {
     mode: Option<String>,
+    out: Option<String>,
+    src: Option<String>,
+    row: Option<String>,
 }
 
 async fn delete_task(
@@ -1143,7 +1153,18 @@ async fn delete_task(
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let id_str = id.to_string();
-    let mode = if q.mode.as_deref() == Some("output") { "output" } else { "full" };
+    // Selection: mode=custom uses explicit out/src/row flags (each "1").
+    // Legacy: mode=output -> outputs only; otherwise everything, but the
+    // source is only removed when unshared (never blocks the delete).
+    let (del_output, del_source_req, del_row, explicit_source) = if q.mode.as_deref() == Some("custom") {
+        let f = |v: &Option<String>| v.as_deref() == Some("1");
+        (f(&q.out), f(&q.src), f(&q.row), f(&q.src))
+    } else if q.mode.as_deref() == Some("output") {
+        (true, false, false, false)
+    } else {
+        (true, true, true, false)
+    };
+    let mode = if q.mode.as_deref() == Some("custom") { "custom" } else if del_row { "full" } else { "output" };
 
     // Capture source info + status before touching anything.
     let (source_url, source_type, status) = match sqlx::query_as::<_, (String, String, String)>(
@@ -1158,7 +1179,7 @@ async fn delete_task(
         None => (String::new(), String::new(), String::new()),
     };
     if matches!(status.as_str(), "processing" | "queued") {
-        return Err((StatusCode::CONFLICT, Json(json!({"error": "Task is still processing — cancel it first, then delete."}))));
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "Task is still processing — cancel it first, then delete.", "task_status": status}))));
     }
 
     let temp_dir = PathBuf::from(&state.config.temp_dir);
@@ -1181,67 +1202,92 @@ async fn delete_task(
     let (output_size, clip_files) = output_files_and_size(&state, &id_str).await;
     let out_dir = PathBuf::from(&state.config.output_dir).join(&id_str);
 
-    if mode == "full" && source_exists && shared > 0 {
-        return Err((StatusCode::CONFLICT, Json(json!({
-            "error": format!("Source is shared with {} other task(s) — delete those first, or use Output only.", shared),
-            "shared": shared,
-        }))));
+    // Source policy: explicit custom selection deletes the source even when
+    // shared (other tasks' rendered outputs are unaffected; only their
+    // re-render/recrop breaks). Legacy "full" deletes it only when unshared.
+    // Sharing never blocks the rest of the delete.
+    let del_source = del_source_req && source_exists && (explicit_source || shared == 0);
+    let source_retained = del_source_req && source_exists && !del_source;
+
+    let mut freed: u64 = 0;
+    let mut failures: Vec<String> = Vec::new();
+    if del_output {
+        for f in &clip_files {
+            if tokio::fs::remove_file(f).await.is_err() && f.exists() {
+                failures.push(format!("clip file: {}", f.display()));
+            }
+        }
+        tokio::fs::remove_dir_all(&out_dir).await.ok();
+        sqlx::query("DELETE FROM generated_clips WHERE task_id = ?")
+            .bind(&id_str).execute(&state.db).await.ok();
+        freed += output_size;
     }
 
-    // Remove output files (clip files + whole output dir) in both modes.
-    for f in &clip_files {
-        tokio::fs::remove_file(f).await.ok();
+    if del_row {
+        sqlx::query("DELETE FROM tasks WHERE id = ?")
+            .bind(&id_str).execute(&state.db).await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+        sqlx::query("DELETE FROM narrate_direct_plans WHERE task_id = ?")
+            .bind(&id_str).execute(&state.db).await.ok();
+        sqlx::query("DELETE FROM ai_crop_checkpoints WHERE task_id = ?")
+            .bind(&id_str).execute(&state.db).await.ok();
+        // Colab bundle segment caches for this task (name embeds id prefix).
+        let prefix: String = id_str.chars().take(8).collect();
+        if let Ok(mut rd) = tokio::fs::read_dir(&temp_dir).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.contains(&prefix) {
+                    if let Ok(md) = entry.metadata().await { freed += md.len(); }
+                    tokio::fs::remove_file(entry.path()).await.ok();
+                }
+            }
+        }
+    } else if del_output {
+        // Row kept: mark it so History shows outputs are gone.
+        let msg = if del_source { "Output + source deleted" } else { "Output deleted — source retained" };
+        sqlx::query("UPDATE tasks SET progress_message = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(msg).bind(&id_str).execute(&state.db).await.ok();
+    } else if del_source {
+        sqlx::query("UPDATE tasks SET progress_message = 'Source deleted — outputs retained', updated_at = datetime('now') WHERE id = ?")
+            .bind(&id_str).execute(&state.db).await.ok();
     }
-    tokio::fs::remove_dir_all(&out_dir).await.ok();
-    sqlx::query("DELETE FROM generated_clips WHERE task_id = ?")
-        .bind(&id_str)
-        .execute(&state.db)
-        .await
-        .ok();
 
-    if mode == "output" {
-        // Keep the row + source; mark it so History shows outputs are gone.
-        sqlx::query("UPDATE tasks SET progress_message = 'Output deleted — source retained', updated_at = datetime('now') WHERE id = ?")
-            .bind(&id_str)
-            .execute(&state.db)
-            .await
-            .ok();
-        return Ok(Json(json!({
-            "message": "Output deleted — source retained",
-            "mode": "output",
-            "source_deleted": false,
-            "source_exists": source_exists,
-            "freed_bytes": output_size,
-        })));
-    }
-
-    // mode == "full": row + output gone (above); source too when unshared.
-    sqlx::query("DELETE FROM tasks WHERE id = ?")
-        .bind(&id_str)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-    sqlx::query("DELETE FROM ai_crop_checkpoints WHERE task_id = ?")
-        .bind(&id_str)
-        .execute(&state.db)
-        .await
-        .ok();
     let mut source_deleted = false;
-    if source_exists {
+    if del_source {
         if let Some(p) = &resolved.main {
             tokio::fs::remove_file(p).await.ok();
             source_deleted = !p.exists();
         }
-        if let Some(p) = &resolved.audio {
-            tokio::fs::remove_file(p).await.ok();
+        if source_deleted {
+            freed += source_size;
+            if let Some(p) = &resolved.audio {
+                if let Ok(md) = tokio::fs::metadata(p).await { freed += md.len(); }
+                tokio::fs::remove_file(p).await.ok();
+            }
+        } else {
+            failures.push("source file".to_string());
         }
     }
+
+    let message = match (del_output, del_source, del_row) {
+        (true, true, true) => "Task, output and source deleted",
+        (true, _, true) => "Task and output deleted",
+        (_, true, true) => "Task and source deleted",
+        (true, true, false) => "Output and source deleted",
+        (true, false, false) => "Output deleted — source retained",
+        (false, true, false) => "Source deleted — outputs retained",
+        (false, false, true) => "Task deleted",
+        _ => "Nothing selected",
+    };
     Ok(Json(json!({
-        "message": "Task deleted",
-        "mode": "full",
+        "message": message,
+        "mode": mode,
+        "deleted": { "output": del_output, "source": source_deleted, "row": del_row },
         "source_deleted": source_deleted,
-        "source_exists": source_exists,
-        "freed_bytes": output_size + if source_deleted { source_size } else { 0 },
+        "source_retained": source_retained,
+        "source_exists": source_exists && !source_deleted,
+        "freed_bytes": freed,
+        "failures": failures,
     })))
 }
 
