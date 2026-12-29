@@ -420,6 +420,32 @@ async fn run_ffmpeg(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Audio chain for segment muxes: reset timestamps first (input-seeked
+/// audio can carry PTS offsets that make afade evaluate against source
+/// coordinates and fade the whole segment to silence), fade in/out, then
+/// pad with silence and trim to exactly `dur` so audio never ends early
+/// relative to the segment video. Replaces the old `-shortest` behaviour,
+/// which cut whichever stream ended first.
+fn seg_audio_chain(dur: f64, fade: f64) -> String {
+    format!(
+        "asetpts=PTS-STARTPTS,afade=t=in:st=0:d={fade},afade=t=out:st={}:d={fade},apad,atrim=end={dur}",
+        (dur - fade).max(0.0),
+        dur = dur,
+        fade = fade,
+    )
+}
+
+/// Extract an exact audio slice to a WAV (timestamps start at 0). Muxing
+/// from WAV avoids second-input `-ss` timestamp inheritance when pairing
+/// it with a separately rendered (silent) video segment.
+async fn extract_audio_wav(source: &Path, start: f64, dur: f64, out: &Path) -> Result<()> {
+    run_ffmpeg(&[
+        "-y".into(), "-ss".into(), format!("{start:.3}"), "-i".into(), source.to_str().context("bad path")?.to_string(),
+        "-t".into(), format!("{dur:.3}"), "-vn".into(), "-ac".into(), "2".into(), "-ar".into(), "44100".into(),
+        "-c:a".into(), "pcm_s16le".into(), out.to_str().context("bad path")?.to_string(),
+    ]).await
+}
+
 fn free_bytes(dir: &Path) -> u64 {
     let out = std::process::Command::new("df").args(["-P", "-k"]).arg(dir).output();
     let Ok(out) = out else { return 0 };
@@ -1681,14 +1707,18 @@ async fn render_direct(
                     let _ = tokio::fs::remove_file(&list_path).await;
                     joined
                 };
-                let afade = format!("afade=t=in:st=0:d=0.03,afade=t=out:st={}:d=0.03", (dur - 0.03).max(0.0));
-                run_ffmpeg(&[
+                let vo_wav = output_dir.join(format!("{}-seg{:02}-vo.wav", slug, i + 1));
+                extract_audio_wav(&vo_path, vs, dur, &vo_wav).await?;
+                let afade = seg_audio_chain(dur, 0.03);
+                let mux_res = run_ffmpeg(&[
                     "-y".into(), "-i".into(), visual_path.to_str().context("bad path")?.to_string(),
-                    "-ss".into(), vs.to_string(), "-i".into(), vo_path.to_str().context("bad path")?.to_string(),
+                    "-i".into(), vo_wav.to_str().context("bad path")?.to_string(),
                     "-t".into(), dur.to_string(), "-map".into(), "0:v".into(), "-map".into(), "1:a".into(),
-                    "-af".into(), afade, "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-shortest".into(),
+                    "-af".into(), afade, "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
                     out_path.to_str().context("bad path")?.to_string(),
-                ]).await?;
+                ]).await;
+                let _ = tokio::fs::remove_file(&vo_wav).await;
+                mux_res?;
                 for p in &parts { let _ = tokio::fs::remove_file(p).await; }
                 if visual_path.to_str() != parts.first().and_then(|p| p.to_str()) {
                     let _ = tokio::fs::remove_file(&visual_path).await;
@@ -1698,7 +1728,7 @@ async fn render_direct(
                 let ss = seg["source_start"].as_f64().unwrap_or(0.0);
                 let se = seg["source_end"].as_f64().unwrap_or(ss);
                 let dur = (se - ss).max(0.1);
-                let afade = format!("afade=t=in:st=0:d=0.08,afade=t=out:st={}:d=0.08", (dur - 0.08).max(0.0));
+                let afade = seg_audio_chain(dur, 0.08);
                 let kfs: Vec<(f64, f64)> = seg["crop_keyframes"].as_array()
                     .map(|arr| arr.iter().filter_map(|k| Some((k["t"].as_f64()?, k["x_frac"].as_f64()?.clamp(0.0, 1.0)))).collect())
                     .unwrap_or_default();
@@ -1709,26 +1739,32 @@ async fn render_direct(
                 if !trects.is_empty() {
                     let prefix = format!("{}-seg{:02}-evtk", slug, i + 1);
                     let joined = render_tracked_video(&source_path, output_dir, &prefix, ss, se, &cfg.aspect_ratio, &trects, src_w, src_h).await?;
+                    let src_wav = output_dir.join(format!("{}-seg{:02}-src.wav", slug, i + 1));
+                    extract_audio_wav(&source_path, ss, dur, &src_wav).await?;
                     let res = run_ffmpeg(&[
                         "-y".into(), "-i".into(), joined.to_str().context("bad path")?.to_string(),
-                        "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
+                        "-i".into(), src_wav.to_str().context("bad path")?.to_string(),
                         "-t".into(), dur.to_string(), "-map".into(), "0:v".into(), "-map".into(), "1:a".into(),
-                        "-af".into(), afade, "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-shortest".into(),
+                        "-af".into(), afade.clone(), "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
                         out_path.to_str().context("bad path")?.to_string(),
                     ]).await;
+                    let _ = tokio::fs::remove_file(&src_wav).await;
                     let _ = tokio::fs::remove_file(&joined).await;
                     res?;
                 } else if !kfs.is_empty() {
                     // User-placed keyframed crop: silent keyframed video + source audio w/ fades
                     let prefix = format!("{}-seg{:02}-evkf", slug, i + 1);
                     let joined = render_keyframed_video(&source_path, output_dir, &prefix, ss, se, &cfg.aspect_ratio, &kfs).await?;
+                    let src_wav = output_dir.join(format!("{}-seg{:02}-src.wav", slug, i + 1));
+                    extract_audio_wav(&source_path, ss, dur, &src_wav).await?;
                     let res = run_ffmpeg(&[
                         "-y".into(), "-i".into(), joined.to_str().context("bad path")?.to_string(),
-                        "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
+                        "-i".into(), src_wav.to_str().context("bad path")?.to_string(),
                         "-t".into(), dur.to_string(), "-map".into(), "0:v".into(), "-map".into(), "1:a".into(),
-                        "-af".into(), afade, "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-shortest".into(),
+                        "-af".into(), afade.clone(), "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
                         out_path.to_str().context("bad path")?.to_string(),
                     ]).await;
+                    let _ = tokio::fs::remove_file(&src_wav).await;
                     let _ = tokio::fs::remove_file(&joined).await;
                     res?;
                 } else {
@@ -1739,7 +1775,7 @@ async fn render_direct(
                         "-y".into(), "-ss".into(), ss.to_string(), "-i".into(), source_path.to_str().context("bad path")?.to_string(),
                         "-t".into(), dur.to_string(), "-vf".into(), vf, "-af".into(), afade,
                         "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(), "-pix_fmt".into(), "yuv420p".into(),
-                        "-c:a".into(), "aac".into(), "-shortest".into(),
+                        "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(),
                         out_path.to_str().context("bad path")?.to_string(),
                     ]).await?;
                 }
@@ -1769,9 +1805,19 @@ async fn render_direct(
         let pct = 85 + ((i * 10 / seg_total) as i32).min(9);
         emit_progress(db, task_id_str, pct, &format!("Assembling final video… segment {} of {}", i + 1, seg_total), "processing").await;
         let norm = output_dir.join(format!("{}-norm{:02}.mp4", slug, i + 1));
+        // Reset audio timestamps and pad/trim audio to the segment's probed
+        // duration so concat-copy joins segments sample-accurately (audio
+        // must never be shorter than its video at a boundary).
+        let seg_dur = get_video_duration(s).await.unwrap_or(0.0);
+        let norm_af = if seg_dur > 0.0 {
+            format!("asetpts=PTS-STARTPTS,apad,atrim=end={seg_dur:.3}")
+        } else {
+            "asetpts=PTS-STARTPTS".to_string()
+        };
         run_ffmpeg(&[
             "-y".into(), "-i".into(), s.to_str().context("bad path")?.to_string(),
             "-vf".into(), format!("scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"),
+            "-af".into(), norm_af,
             "-c:v".into(), "libx264".into(), "-preset".into(), "fast".into(), "-crf".into(), "18".into(),
             "-pix_fmt".into(), "yuv420p".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-ar".into(), "44100".into(),
             norm.to_str().context("bad path")?.to_string(),

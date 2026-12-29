@@ -391,15 +391,18 @@ pub async fn process_narrate_task(db: &DbPool, cfg: &PipelineConfig, output_dir:
         let muxed_path = output_dir.join(format!("{}_muxed.mp4", seg_stem));
         if is_outro_card {
             // Card visual already has a silent audio track; replace with narration.
+            // Reset timestamps + pad/trim audio to the segment duration so it
+            // can never end (or be faded out) early relative to the video.
             run_ffmpeg(&[
                 "-y".into(),
                 "-i".into(), visual_path.to_str().context("bad path")?.to_string(),
                 "-i".into(), audio_path.to_str().context("bad path")?.to_string(),
                 "-map".into(), "0:v".into(),
                 "-map".into(), "1:a".into(),
+                "-af".into(), format!("asetpts=PTS-STARTPTS,apad,atrim=end={audio_dur:.3}"),
                 "-c:v".into(), "copy".into(),
                 "-c:a".into(), "aac".into(),
-                "-shortest".into(),
+                "-t".into(), format!("{audio_dur:.3}"),
                 muxed_path.to_str().context("bad path")?.to_string(),
             ])
             .await?;
@@ -411,12 +414,13 @@ pub async fn process_narrate_task(db: &DbPool, cfg: &PipelineConfig, output_dir:
                 "-i".into(), audio_path.to_str().context("bad path")?.to_string(),
                 "-map".into(), "0:v".into(),
                 "-map".into(), "1:a".into(),
+                "-af".into(), format!("asetpts=PTS-STARTPTS,apad,atrim=end={audio_dur:.3}"),
                 "-c:v".into(), "libx264".into(),
                 "-preset".into(), "fast".into(),
                 "-crf".into(), "18".into(),
                 "-pix_fmt".into(), "yuv420p".into(),
                 "-c:a".into(), "aac".into(),
-                "-shortest".into(),
+                "-t".into(), format!("{audio_dur:.3}"),
                 muxed_path.to_str().context("bad path")?.to_string(),
             ])
             .await?;
