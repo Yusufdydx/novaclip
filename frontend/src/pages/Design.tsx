@@ -512,7 +512,7 @@ export default function Design() {
         </p>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(300px, 380px) 1fr", gap: "1.25rem", alignItems: "start" }}>
+      <div className="design-layout" style={{ display: "grid", gridTemplateColumns: "minmax(300px, 380px) 1fr", gap: "1.25rem", alignItems: "start" }}>
         <div>
           <div style={card}>
             <label style={labelStyle}><Clapperboard size={15} color="#22d3ee" /> 1 · Source</label>
@@ -584,7 +584,7 @@ export default function Design() {
                 </div>
               ) : (
                 <>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.5rem" }}>
+                  <div className="design-grid-2" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.5rem" }}>
                     <div>
                       <label style={labelStyle}>Trim start (s)</label>
                       <input className="input" type="number" step="0.1" min="0" placeholder="0" value={trimStart} onChange={(e) => setTrimStart(e.target.value)} style={{ fontSize: "0.85rem" }} />
@@ -668,7 +668,7 @@ export default function Design() {
                     </button>
                   </span>
                 </div>
-                {job.brief && <div style={{ fontSize: "0.82rem", color: "#ccc", marginTop: "0.6rem", whiteSpace: "pre-wrap" }}>{job.brief}</div>}
+                {job.brief && <div className="brief-box" title={job.brief} style={{ fontSize: "0.82rem", color: "#ccc", marginTop: "0.6rem", whiteSpace: "pre-wrap" }}>{job.brief}</div>}
                 {(job.error || job.error_message) && (
                   <div style={{ marginTop: "0.75rem", fontSize: "0.82rem", color: "#fca5a5", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.4)", borderRadius: "8px", padding: "0.6rem 0.7rem", wordBreak: "break-word" }}>{job.error || job.error_message}</div>
                 )}
@@ -744,7 +744,7 @@ export default function Design() {
                   <div style={{ marginTop: "1.25rem", borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: "1rem" }}>
                     <label style={labelStyle}>Edit spec</label>
                     <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-                      <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "0.5rem" }}>
+                      <div className="design-grid-21" style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "0.5rem" }}>
                         <div>
                           <span style={miniLabel}>Hook title</span>
                           <input className="input" value={editor.hookTitle} onChange={(e) => setEditor((p: any) => ({ ...p, hookTitle: e.target.value }))} disabled={editorDisabled} style={miniInput} placeholder="Hook text" />
@@ -755,7 +755,7 @@ export default function Design() {
                         </div>
                       </div>
 
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.5rem" }}>
+                      <div className="design-grid-2" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.5rem" }}>
                         <div>
                           <span style={miniLabel}>Caption style</span>
                           <select className="input" value={editor.captionStyle} onChange={(e) => setEditor((p: any) => ({ ...p, captionStyle: e.target.value }))} disabled={editorDisabled} style={{ ...selectStyle, fontSize: "0.75rem", padding: "0.3rem 0.4rem" }}>

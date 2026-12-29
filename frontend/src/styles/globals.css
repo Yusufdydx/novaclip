@@ -105,4 +105,28 @@ a { color: inherit; text-decoration: none; }
 
 select.input { appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23666' d='M6 8L1 3h10z'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 1rem center; padding-right: 2.5rem; }
 
-@media (max-width: 768px) { .clips-grid { grid-template-columns: 1fr; } .container { padding: 0 1rem; } }
+/* ---- Mobile nav: hamburger drawer ------------------------------------------------ */
+.nav-hamburger { display: none; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 9px; border: 1px solid var(--border); background: #0c0c0f; color: #ddd; cursor: pointer; flex-shrink: 0; }
+.nav-backdrop { position: fixed; inset: 0; z-index: 150; background: rgba(0,0,0,0.62); }
+.nav-drawer { position: fixed; top: 64px; left: 0; bottom: 0; z-index: 200; width: min(304px, 86vw); background: #0d0d0f; border-right: 1px solid var(--border); padding: 1rem; display: flex; flex-direction: column; gap: 0.3rem; overflow-y: auto; box-shadow: 8px 0 32px rgba(0,0,0,0.5); }
+.nav-drawer a, .nav-drawer button.nav-drawer-action { justify-content: flex-start; }
+.nav-drawer .nav-drawer-action { display: flex; align-items: center; gap: 0.4rem; padding: 0.55rem 0.75rem; border-radius: 8px; font-size: 0.85rem; font-weight: 700; background: transparent; color: #ddd; border: 1px solid transparent; cursor: pointer; font-family: inherit; text-decoration: none; text-align: left; width: 100%; }
+.nav-drawer-divider { height: 1px; background: var(--border); margin: 0.6rem 0; }
+
+/* ---- Design workspace: long brief stays in a scrollable box --------------------- */
+.brief-box { max-height: 168px; overflow-y: auto; overflow-x: hidden; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 0.6rem 0.75rem; word-break: break-word; }
+
+/* ---- Responsive collapse -------------------------------------------------------- */
+@media (max-width: 900px) {
+  .nav-mode-switcher, .nav-actions { display: none !important; }
+  .nav-hamburger { display: inline-flex; }
+  .nav-inner { padding: 0 1rem; }
+}
+@media (max-width: 768px) {
+  .clips-grid { grid-template-columns: 1fr; }
+  .container { padding: 0 1rem; }
+  /* Design workspace: single column — form on top, workspace below it */
+  .design-layout { grid-template-columns: 1fr !important; }
+  .design-grid-2, .design-grid-21 { grid-template-columns: 1fr !important; }
+  .brief-box { max-height: 132px; }
+}

@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { History, Settings, Github, Scissors, Film, Wand2, Megaphone, Youtube, Mic, Clapperboard } from "lucide-react";
+import { History, Settings, Github, Scissors, Film, Wand2, Megaphone, Youtube, Mic, Clapperboard, Menu, X } from "lucide-react";
 import { SettingsModal } from "./SettingsModal";
 import { GitHubStars } from "./GitHubStars";
 
@@ -8,6 +8,7 @@ type Mode = "clipper" | "studio" | "novaedit" | "repurpose" | "youtube" | "narra
 
 export default function Nav() {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
   const historyActive = location.pathname === "/history";
   const [mode, setMode] = useState<Mode>(() => {
@@ -64,6 +65,8 @@ export default function Nav() {
     };
   }, [location.pathname]);
 
+  useEffect(() => { setMobileOpen(false); }, [location.pathname]);
+
   const tabStyle = (tab: Mode) => {
     const active = !historyActive && mode === tab;
     const colors = {
@@ -97,7 +100,10 @@ export default function Nav() {
       <nav className="nav">
         <div className="nav-inner">
           <div style={{ display: "flex", alignItems: "center", gap: "1.75rem" }}>
-            <Link to="/" className="nav-logo" style={{ display: "flex", alignItems: "center", gap: "0.6rem", marginLeft: "-0.85rem" }}>
+            <button type="button" className="nav-hamburger" aria-label={mobileOpen ? "Close menu" : "Open menu"} aria-expanded={mobileOpen} onClick={() => setMobileOpen((o) => !o)}>
+              {mobileOpen ? <X size={20} /> : <Menu size={20} />}
+            </button>
+            <Link to="/" className="nav-logo" style={{ display: "flex", alignItems: "center", gap: "0.6rem", marginLeft: "-0.85rem" }} onClick={() => setMobileOpen(false)}>
               <img
                 src="/logo.jpg?v=2"
                 alt="NovaClip Logo"
@@ -112,8 +118,8 @@ export default function Nav() {
               <span>Nova<span>Clip</span></span>
             </Link>
 
-            {/* Mode Switcher Pill */}
-            <div style={{ display: "flex", background: "#0c0c0f", padding: "0.2rem", borderRadius: "10px", border: "1px solid rgba(255,255,255,0.08)" }}>
+            {/* Mode Switcher Pill (desktop; moves into the hamburger drawer on mobile) */}
+            <div className="nav-mode-switcher" style={{ display: "flex", background: "#0c0c0f", padding: "0.2rem", borderRadius: "10px", border: "1px solid rgba(255,255,255,0.08)" }}>
               <Link to="/" style={tabStyle("clipper")}>
                 <Scissors size={14} /> Nova Clipper
               </Link>
@@ -138,7 +144,7 @@ export default function Nav() {
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+          <div className="nav-actions" style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
             <button
               className="btn btn-ghost btn-sm"
               data-open-settings
@@ -166,6 +172,37 @@ export default function Nav() {
           </div>
         </div>
       </nav>
+
+      {mobileOpen && (
+        <>
+          <div className="nav-backdrop" onClick={() => setMobileOpen(false)} />
+          <aside className="nav-drawer" aria-label="Site menu">
+            {([
+              { to: "/", tab: "clipper" as Mode, label: "Nova Clipper", Icon: Scissors },
+              { to: "/studio", tab: "studio" as Mode, label: "Nova Studio", Icon: Film },
+              { to: "/novaedit", tab: "novaedit" as Mode, label: "Nova Edit", Icon: Wand2 },
+              { to: "/repurpose", tab: "repurpose" as Mode, label: "Nova Repurpose", Icon: Megaphone },
+              { to: "/youtube", tab: "youtube" as Mode, label: "YouTube Studio", Icon: Youtube },
+              { to: "/narration", tab: "narrate" as Mode, label: "Narrate", Icon: Mic },
+              { to: "/design", tab: "design" as Mode, label: "Design", Icon: Clapperboard },
+            ]).map((m) => (
+              <Link key={m.tab} to={m.to} onClick={() => setMobileOpen(false)} style={{ ...tabStyle(m.tab), width: "100%", justifyContent: "flex-start", padding: "0.6rem 0.75rem", fontSize: "0.85rem" }}>
+                <m.Icon size={16} /> {m.label}
+              </Link>
+            ))}
+            <div className="nav-drawer-divider" />
+            <button type="button" className="nav-drawer-action" onClick={() => { setMobileOpen(false); setSettingsOpen(true); }}>
+              <Settings size={16} /> Settings
+            </button>
+            <Link to="/history" onClick={() => setMobileOpen(false)} className="nav-drawer-action" style={{ background: historyActive ? "rgba(255,255,255,0.12)" : undefined, color: historyActive ? "#fff" : undefined }}>
+              <History size={16} /> History
+            </Link>
+            <a href="https://github.com/samolubukun/NovaClip" target="_blank" rel="noopener noreferrer" className="nav-drawer-action">
+              <Github size={16} /> GitHub <GitHubStars />
+            </a>
+          </aside>
+        </>
+      )}
 
       <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </>

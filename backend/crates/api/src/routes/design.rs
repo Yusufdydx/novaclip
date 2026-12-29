@@ -136,6 +136,26 @@ fn quality_dims(quality: &str) -> (i64, i64) {
     }
 }
 
+/// Stage a source file into the design service's inputs dir (shared
+/// design_data volume). The design container cannot see /app/outputs, so
+/// workspace clips must be copied there — URL mode already downloads into
+/// inputs at create. Idempotent: existing staged copy is reused (a later
+/// job needing the same basename re-stages after a delete cleaned it).
+/// Returns the basename the design service resolves.
+async fn stage_design_source(state: &AppState, source_file: &str) -> Result<String, ApiErr> {
+    let base = basename_of(source_file)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid source file"))?;
+    let inputs_dir = StdPath::new(&state.config.design_data_dir).join("inputs");
+    tokio::fs::create_dir_all(&inputs_dir).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dest = inputs_dir.join(&base);
+    if !dest.exists() {
+        tokio::fs::copy(source_file, &dest).await
+            .map_err(|e| err(StatusCode::NOT_FOUND, format!("source file not found: {} ({})", source_file, e)))?;
+    }
+    Ok(base)
+}
+
 async fn create_job(
     State(state): State<AppState>,
     Json(req): Json<CreateJobRequest>,
@@ -163,6 +183,9 @@ async fn create_job(
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let (file_path,) = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Clip not found for task"))?;
+        // Stage into design inputs now (fails fast if the clip file is gone)
+        // — the design container cannot read /app/outputs.
+        stage_design_source(&state, &file_path).await?;
         source_file = Some(file_path);
     } else if mode == "url" {
         let url = req.source_url.clone().filter(|s| !s.trim().is_empty())
@@ -314,21 +337,15 @@ async fn delete_job(
             }
         }
     }
-    // Owned input copy (url mode downloads into design_data/inputs/): only
-    // delete when the source lives under an "inputs" dir inside design_data,
-    // addressed by basename only (never delete workspace clip files).
+    // Staged input copy in design_data/inputs (url mode downloads there;
+    // workspace clips are copied there by stage_design_source): remove by
+    // basename only — never the original file wherever it lives. Another
+    // job sharing the basename re-stages at stills/render time.
     if let Some(source_file) = row.get::<Option<String>, _>("source_file") {
-        let p = StdPath::new(&source_file);
-        let parent_is_inputs = p.parent()
-            .and_then(|par| par.file_name())
-            .map(|n| n == "inputs")
-            .unwrap_or(false);
-        if parent_is_inputs && p.starts_with(&state.config.design_data_dir) {
-            if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
-                let input_path = StdPath::new(&state.config.design_data_dir).join("inputs").join(&name);
-                if tokio::fs::remove_file(&input_path).await.is_ok() {
-                    removed.push(name);
-                }
+        if let Some(name) = basename_of(&source_file) {
+            let input_path = StdPath::new(&state.config.design_data_dir).join("inputs").join(&name);
+            if tokio::fs::remove_file(&input_path).await.is_ok() {
+                removed.push(name);
             }
         }
     }
@@ -1130,7 +1147,10 @@ async fn render_stills(
             times.push(t);
         }
     }
-    let source_rel = source_file.as_deref().and_then(basename_of);
+    let source_rel = match &source_file {
+        Some(sf) => Some(stage_design_source(&state, sf).await?),
+        None => None,
+    };
     let mut files: Vec<String> = Vec::new();
     let mut results: Vec<Value> = Vec::new();
     for t in &times {
@@ -1175,7 +1195,10 @@ async fn start_render(
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Generate a spec first"))?;
     let spec: Value = serde_json::from_str(&spec_str).unwrap_or(Value::Null);
     let source_file = row.get::<Option<String>, _>("source_file");
-    let source_rel = source_file.as_deref().and_then(basename_of);
+    let source_rel = match &source_file {
+        Some(sf) => Some(stage_design_source(&state, sf).await?),
+        None => None,
+    };
     let body = json!({
         "jobId": id,
         "props": spec,
