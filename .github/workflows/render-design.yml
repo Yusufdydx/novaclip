@@ -1,0 +1,67 @@
+# Design full-video renders run HERE (GitHub-hosted runner, 16GB RAM),
+# not on the 2GB VPS, where Remotion OOM-kills. The VPS design service
+# dispatches this workflow (workflow_dispatch), the runner downloads
+# spec+source from the VPS with a short-lived GitHub OIDC token (no
+# secrets in inputs — this repo is public), renders, and uploads the
+# MP4 back to the VPS. This file must also exist on the default branch
+# (main) for dispatch to be allowed; code is checked out from `ref`.
+name: Render design (GitHub)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Design job UUID on the VPS"
+        required: true
+        type: string
+      api_base:
+        description: "Public base URL of the VPS API (no trailing slash)"
+        required: true
+        type: string
+        default: "https://456.licofy.com"
+      ref:
+        description: "Branch containing the design code"
+        required: false
+        type: string
+        default: "diet"
+
+permissions:
+  id-token: write # OIDC token for VPS dispatch endpoints
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330 # under the 360-min hosted-runner hard cap
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: design/package-lock.json
+
+      - name: Install design dependencies
+        working-directory: design
+        run: npm ci
+
+      - name: Render on GitHub runner
+        working-directory: design
+        run: |
+          node gh-render.mjs \
+            --job-id "${{ inputs.job_id }}" \
+            --api-base "${{ inputs.api_base }}" \
+            --concurrency 4 \
+            --out "${{ github.workspace }}/output.mp4"
+
+      - name: Keep output as artifact (fallback retrieval, 1 day)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: design-output-${{ inputs.job_id }}
+          path: ${{ github.workspace }}/output.mp4
+          retention-days: 1
+          if-no-files-found: warn
