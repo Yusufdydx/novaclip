@@ -469,7 +469,7 @@ async fn create_task(
     .bind(&crop_position)
     .bind(req.caption_pos_x.unwrap_or(0.5).clamp(0.05, 0.95))
     .bind(req.caption_pos_y.map(|v| v.clamp(0.05, 0.95)).unwrap_or(-1.0))
-    .bind(match req.source_quality.as_deref() { Some("720") => "720", Some("1080") => "1080", _ => "best" })
+    .bind(match req.source_quality.as_deref() { Some("480") => "480", Some("720") => "720", Some("1080") => "1080", Some("1440") => "1440", Some("2160") => "2160", _ => "best" })
     .execute(&state.db)
     .await
     .map_err(|e| {

@@ -1,8 +1,8 @@
 import { useState, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { Link2, Upload, Zap, Sparkles, Smartphone, Square, Monitor, Film, Plus, Minus, Check, Sliders, Cpu, Wand2, Languages, MessageSquareText, FormInput, Send, Mic } from "lucide-react";
+import { Link2, Upload, Zap, Sparkles, Smartphone, Square, Monitor, Film, Plus, Minus, Check, Sliders, Cpu, Wand2, Languages, MessageSquareText, FormInput, Send, Mic, Search } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { api, API_BASE } from "@/lib/api";
 import { motion } from "framer-motion";
 import { GEMINI_MODELS, OPENROUTER_MODELS, type LlmProvider } from "@/lib/llmModels";
 import CaptionPositionDrag from "@/components/CaptionPositionDrag";
@@ -26,6 +26,77 @@ const CAPTION_TEMPLATES = [
   { id: "cyber",   label: "Cyber Lime", color: "#39FF14", bg: "transparent", textColor: "#39FF14", highlightColor: "#00FFFF" },
   { id: "clean",   label: "Clean Dark", color: "#FFE000", bg: "rgba(20,20,22,0.9)", textColor: "#FFFFFF", highlightColor: "#FFE000" },
 ];
+
+type SourceCheckRow = { height?: number; width?: number; fps?: number; vcodec?: string; codec?: string; ext?: string; format_id?: string; filesize?: number | null; is_estimate?: boolean };
+type SourceCheckResult = { title?: string; duration?: number; disk_free_bytes?: number; rows?: SourceCheckRow[] };
+const ALLOWED_QUALITIES = [480, 720, 1080, 1440, 2160];
+function fmtCheckSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "—";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0; let n = bytes;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i === 0 ? 0 : 1)} ${u[i]}`;
+}
+function fmtCheckDuration(sec?: number): string {
+  const t = Math.max(0, Math.round(sec || 0));
+  return `${Math.floor(t / 3600)}:${String(Math.floor((t % 3600) / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
+}
+function SourceQualityChecker({ url, quality, onUse }: { url: string; quality: string; onUse: (height: number) => void }) {
+  const [loading, setLoading] = useState(false);
+  const [data, setData] = useState<SourceCheckResult | null>(null);
+  const check = async () => {
+    if (!url.trim()) { toast.error("Paste a YouTube link first"); return; }
+    setLoading(true);
+    try {
+      const r = await fetch(`${API_BASE}/source/check`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: url.trim() }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || (typeof d.detail === "string" ? d.detail : "") || `Check failed (HTTP ${r.status})`);
+      setData(d);
+    } catch (e: any) {
+      toast.error(e.message || "Check failed");
+    } finally { setLoading(false); }
+  };
+  const useRow = (row: SourceCheckRow) => { const h = Number(row.height); if (ALLOWED_QUALITIES.includes(h)) onUse(h); };
+  return (
+    <>
+      <button type="button" className="btn btn-secondary btn-sm" onClick={check} disabled={loading} style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", flexShrink: 0 }}>
+        <Search size={13} /> {loading ? "Checking…" : "Check quality & size"}
+      </button>
+      {data && (
+        <div style={{ flexBasis: "100%", width: "100%", background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "10px", padding: "0.7rem 0.8rem" }}>
+          <div style={{ fontSize: "0.82rem", color: "#fff", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", textAlign: "left" }}>{data.title || "Source"}</div>
+          <div style={{ fontSize: "0.72rem", color: "#888", margin: "0.2rem 0 0.5rem", textAlign: "left" }}>Duration {fmtCheckDuration(data.duration)} · Disk free {fmtCheckSize(data.disk_free_bytes)}</div>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.78rem" }}>
+              <thead><tr style={{ color: "#888", textAlign: "left" }}><th style={{ padding: "0.3rem 0.4rem", fontWeight: 700 }}>Quality</th><th style={{ padding: "0.3rem 0.4rem", fontWeight: 700 }}>Codec</th><th style={{ padding: "0.3rem 0.4rem", fontWeight: 700 }}>Size</th><th style={{ padding: "0.3rem 0.4rem" }} /></tr></thead>
+              <tbody>
+                {(data.rows || []).map((row, i) => {
+                  const h = Number(row.height);
+                  const allowed = ALLOWED_QUALITIES.includes(h);
+                  const selected = String(row.height) === String(quality);
+                  const bg = selected ? "rgba(255,224,0,0.12)" : "transparent";
+                  return (
+                    <tr key={i} onClick={() => useRow(row)} title={allowed ? "Use this quality" : "No matching quality option above"} style={{ cursor: allowed ? "pointer" : "default", background: bg, color: "#ddd", borderTop: "1px solid rgba(255,255,255,0.08)" }}
+                      onMouseEnter={(e) => { e.currentTarget.style.background = selected ? bg : "rgba(255,255,255,0.06)"; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.background = bg; }}>
+                      <td style={{ padding: "0.35rem 0.4rem" }}>{row.height ? `${row.height}p${row.width ? ` · ${row.width}×${row.height}` : ""}` : "—"}{selected ? " ✓" : ""}</td>
+                      <td style={{ padding: "0.35rem 0.4rem", color: "#aaa" }}>{row.vcodec || row.codec || row.ext || "—"}</td>
+                      <td style={{ padding: "0.35rem 0.4rem" }}>{row.filesize ? `${row.is_estimate ? "~" : ""}${fmtCheckSize(row.filesize)}` : "—"}</td>
+                      <td style={{ padding: "0.35rem 0.4rem", textAlign: "right" }}>
+                        <button type="button" className="btn btn-secondary btn-sm" disabled={!allowed} title={allowed ? "Use this quality" : "Only 480/720/1080/1440/2160p can be selected above"} onClick={(e) => { e.stopPropagation(); useRow(row); }} style={{ padding: "0.25rem 0.6rem", fontSize: "0.72rem" }}>Use</button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {(data.rows || []).length === 0 && <div style={{ fontSize: "0.78rem", color: "#888", padding: "0.35rem 0", textAlign: "left" }}>No formats returned.</div>}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
 
 interface ChatOption {
   label: string;
@@ -617,13 +688,17 @@ export default function Home() {
                         <span style={{ display: "block", fontSize: "0.7rem", color: "#888", marginTop: "0.35rem", textAlign: "center", lineHeight: 1.3 }}>
                           AI Tracking (Colab): clips wait as raw segments — download each clip's Colab bundle, run tools/colab_reframe.ipynb in Google Colab, and import the tracking JSON on the task page to finish. AI Screenshot: automatic Gemini placement from 3 screenshots per clip. You can also adjust per clip later on the task page.
                         </span>
-                        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem", flexWrap: "wrap" }}>
                           <span style={{ fontSize: "0.72rem", color: "#aaa", fontWeight: 700, flexShrink: 0 }}>Source quality</span>
-                          <select value={sourceQuality} onChange={(e) => setSourceQuality(e.target.value)} style={{ flex: 1, background: "#0d0d11", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.4rem 0.5rem", fontSize: "0.78rem", fontWeight: 700 }}>
-                            <option value="best">Maximum (up to 4K)</option>
-                            <option value="1080">1080p</option>
-                            <option value="720">720p</option>
+                          <select value={sourceQuality} onChange={(e) => setSourceQuality(e.target.value)} style={{ flex: 1, minWidth: "140px", background: "#0d0d11", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.4rem 0.5rem", fontSize: "0.78rem", fontWeight: 700 }}>
+                            <option value="480">Up to 480p (smallest)</option>
+                            <option value="720">Up to 720p</option>
+                            <option value="1080">Up to 1080p (recommended)</option>
+                            <option value="1440">Up to 1440p</option>
+                            <option value="2160">Up to 2160p (4K)</option>
+                            <option value="best">Best available (largest)</option>
                           </select>
+                          <SourceQualityChecker url={url} quality={sourceQuality} onUse={(h) => setSourceQuality(String(h))} />
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.6rem" }}>
                           <span style={{ fontSize: "0.72rem", color: "#aaa", fontWeight: 700, flexShrink: 0 }}>Caption height</span>

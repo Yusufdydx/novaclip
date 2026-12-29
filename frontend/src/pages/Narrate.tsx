@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Mic, Sparkles, Scissors, Upload, X, ChevronUp, ChevronDown, Check, RefreshCw } from "lucide-react";
+import { Mic, Sparkles, Scissors, Upload, X, ChevronUp, ChevronDown, Check, RefreshCw, Search } from "lucide-react";
 import { toast } from "sonner";
 import { api, API_BASE } from "../lib/api";
 import LibraryPicker, { type LibraryClip } from "../components/LibraryPicker";
 import CropDragModal from "../components/CropDragModal";
+import ElapsedTimer from "../components/ElapsedTimer";
 
 const VOICES = [
   { id: "aura-2-orion-en", label: "Male English (default)" },
@@ -30,6 +31,77 @@ const labelStyle: React.CSSProperties = {
 function estSeconds(text: string): number {
   const words = text.trim().split(/\s+/).filter(Boolean).length;
   return Math.round((words / 2.5) * 10) / 10;
+}
+
+type SourceCheckRow = { height?: number; width?: number; fps?: number; vcodec?: string; codec?: string; ext?: string; format_id?: string; filesize?: number | null; is_estimate?: boolean };
+type SourceCheckResult = { title?: string; duration?: number; disk_free_bytes?: number; rows?: SourceCheckRow[] };
+const ALLOWED_QUALITIES = [480, 720, 1080, 1440, 2160];
+function fmtCheckSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "—";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0; let n = bytes;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i === 0 ? 0 : 1)} ${u[i]}`;
+}
+function fmtCheckDuration(sec?: number): string {
+  const t = Math.max(0, Math.round(sec || 0));
+  return `${Math.floor(t / 3600)}:${String(Math.floor((t % 3600) / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
+}
+function SourceQualityChecker({ url, quality, onUse }: { url: string; quality: string; onUse: (height: number) => void }) {
+  const [loading, setLoading] = useState(false);
+  const [data, setData] = useState<SourceCheckResult | null>(null);
+  const check = async () => {
+    if (!url.trim()) { toast.error("Paste a YouTube link first"); return; }
+    setLoading(true);
+    try {
+      const r = await fetch(`${API_BASE}/source/check`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: url.trim() }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || (typeof d.detail === "string" ? d.detail : "") || `Check failed (HTTP ${r.status})`);
+      setData(d);
+    } catch (e: any) {
+      toast.error(e.message || "Check failed");
+    } finally { setLoading(false); }
+  };
+  const useRow = (row: SourceCheckRow) => { const h = Number(row.height); if (ALLOWED_QUALITIES.includes(h)) onUse(h); };
+  return (
+    <>
+      <button type="button" className="btn btn-secondary btn-sm" onClick={check} disabled={loading} style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", flexShrink: 0 }}>
+        <Search size={13} /> {loading ? "Checking…" : "Check quality & size"}
+      </button>
+      {data && (
+        <div style={{ flexBasis: "100%", width: "100%", background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "10px", padding: "0.7rem 0.8rem" }}>
+          <div style={{ fontSize: "0.82rem", color: "#fff", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{data.title || "Source"}</div>
+          <div style={{ fontSize: "0.72rem", color: "#888", margin: "0.2rem 0 0.5rem" }}>Duration {fmtCheckDuration(data.duration)} · Disk free {fmtCheckSize(data.disk_free_bytes)}</div>
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.78rem" }}>
+              <thead><tr style={{ color: "#888", textAlign: "left" }}><th style={{ padding: "0.3rem 0.4rem", fontWeight: 700 }}>Quality</th><th style={{ padding: "0.3rem 0.4rem", fontWeight: 700 }}>Codec</th><th style={{ padding: "0.3rem 0.4rem", fontWeight: 700 }}>Size</th><th style={{ padding: "0.3rem 0.4rem" }} /></tr></thead>
+              <tbody>
+                {(data.rows || []).map((row, i) => {
+                  const h = Number(row.height);
+                  const allowed = ALLOWED_QUALITIES.includes(h);
+                  const selected = String(row.height) === String(quality);
+                  const bg = selected ? "rgba(34,211,238,0.12)" : "transparent";
+                  return (
+                    <tr key={i} onClick={() => useRow(row)} title={allowed ? "Use this quality" : "No matching quality option above"} style={{ cursor: allowed ? "pointer" : "default", background: bg, color: "#ddd", borderTop: "1px solid rgba(255,255,255,0.08)" }}
+                      onMouseEnter={(e) => { e.currentTarget.style.background = selected ? bg : "rgba(255,255,255,0.06)"; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.background = bg; }}>
+                      <td style={{ padding: "0.35rem 0.4rem" }}>{row.height ? `${row.height}p${row.width ? ` · ${row.width}×${row.height}` : ""}` : "—"}{selected ? " ✓" : ""}</td>
+                      <td style={{ padding: "0.35rem 0.4rem", color: "#aaa" }}>{row.vcodec || row.codec || row.ext || "—"}</td>
+                      <td style={{ padding: "0.35rem 0.4rem" }}>{row.filesize ? `${row.is_estimate ? "~" : ""}${fmtCheckSize(row.filesize)}` : "—"}</td>
+                      <td style={{ padding: "0.35rem 0.4rem", textAlign: "right" }}>
+                        <button type="button" className="btn btn-secondary btn-sm" disabled={!allowed} title={allowed ? "Use this quality" : "Only 480/720/1080/1440/2160p can be selected above"} onClick={(e) => { e.stopPropagation(); useRow(row); }} style={{ padding: "0.25rem 0.6rem", fontSize: "0.72rem" }}>Use</button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {(data.rows || []).length === 0 && <div style={{ fontSize: "0.78rem", color: "#888", padding: "0.35rem 0" }}>No formats returned.</div>}
+          </div>
+        </div>
+      )}
+    </>
+  );
 }
 
 export default function Narrate() {
@@ -78,6 +150,8 @@ export default function Narrate() {
   const [dLoadError, setDLoadError] = useState("");
   const [dBusy, setDBusy] = useState("");
   const [dPlanning, setDPlanning] = useState(false);
+  const [dPlanningSince, setDPlanningSince] = useState<number | null>(null);
+  const dPlanningKeyRef = useRef("");
   const [dRunSeq, setDRunSeq] = useState(0);
   const [dPlan, setDPlan] = useState<any>(null);
   const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean; keyframes?: { t: number; x_frac: number }[] }>>({});
@@ -345,6 +419,21 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
+
+  // Elapsed-timer anchor for the "Analyzing…" views: get_plan carries no
+  // timestamps, so stamp when this run (job + dRunSeq) first enters an
+  // analyzing state. dRunSeq bumps on create/open/retry, resetting the anchor.
+  useEffect(() => {
+    const analyzing =
+      dPlanning ||
+      (!!dJobId && !dPlan?.edl && !dPlan?.provider_error);
+    if (!analyzing) return;
+    const key = `${dJobId}:${dRunSeq}`;
+    if (dPlanningKeyRef.current !== key) {
+      dPlanningKeyRef.current = key;
+      setDPlanningSince(Date.now());
+    }
+  }, [dPlanning, dJobId, dRunSeq, dPlan?.edl, dPlan?.provider_error]);
 
   // Poll plan while planning runs in the worker (stops at terminal/review states).
   // dRunSeq is bumped on every create/retry so polling RESTARTS for the new run
@@ -775,11 +864,13 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                 {dRecent.map((t: any) => {
                   const failed = t.status === "error" || t.status === "failed";
                   const badgeBg = t.status === "completed" ? "#047857" : failed ? "#7f1d1d" : "#854d0e";
+                  const timerFrozenAt = t.status === "completed" ? t.completed_at : failed ? (t.updated_at || t.completed_at || null) : null;
+                  const showTimer = ["processing", "queued", "planning"].includes(t.status) || !!timerFrozenAt;
                   return (
                     <div key={t.id} style={{ display: "flex", alignItems: "center", gap: "0.6rem", background: t.id === dJobId ? "rgba(34,211,238,0.08)" : "#131318", border: `1px solid ${t.id === dJobId ? "rgba(34,211,238,0.4)" : "rgba(255,255,255,0.08)"}`, borderRadius: "8px", padding: "0.5rem 0.7rem" }}>
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ fontSize: "0.82rem", color: "#fff", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.source_title || t.source_url || t.id}</div>
-                        <div style={{ fontSize: "0.72rem", color: failed ? "#f87171" : "#888" }}>{t.status}{t.progress > 0 && t.status !== "completed" ? ` ${t.progress}%` : ""}{t.progress_message ? ` — ${t.progress_message}` : ""}{failed && t.error_message ? ` — ${String(t.error_message).slice(0, 120)}` : ""}</div>
+                        <div style={{ fontSize: "0.72rem", color: failed ? "#f87171" : "#888" }}>{t.status}{t.progress > 0 && t.status !== "completed" ? ` ${t.progress}%` : ""}{t.progress_message ? ` — ${t.progress_message}` : ""}{failed && t.error_message ? ` — ${String(t.error_message).slice(0, 120)}` : ""}{showTimer && <ElapsedTimer from={t.created_at} frozenAt={timerFrozenAt} style={{ marginLeft: "0.4rem" }} />}</div>
                       </div>
                       <span style={{ fontSize: "0.68rem", fontWeight: 900, padding: "0.15rem 0.55rem", borderRadius: "999px", background: badgeBg, color: "#fff", textTransform: "uppercase", flexShrink: 0 }}>{t.status}</span>
                       <button type="button" className="btn btn-secondary btn-sm" onClick={() => openDirectJob(t.id)} style={{ flexShrink: 0 }}>{t.id === dJobId ? "Open ✓" : "Open"}</button>
@@ -821,10 +912,14 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
             <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", alignItems: "center", marginBottom: "0.75rem" }}>
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Source quality</label>
               <select value={dQuality} onChange={(e) => setDQuality(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
+                <option value="480">Up to 480p (smallest)</option>
+                <option value="720">Up to 720p</option>
                 <option value="1080">Up to 1080p (recommended)</option>
-                <option value="720">Up to 720p (smallest)</option>
+                <option value="1440">Up to 1440p</option>
+                <option value="2160">Up to 2160p (4K)</option>
                 <option value="best">Best available (largest)</option>
               </select>
+              <SourceQualityChecker url={dUrl} quality={dQuality} onUse={(h) => setDQuality(String(h))} />
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Aspect</label>
               <select value={dAspect} onChange={(e) => { const v = e.target.value; if (v !== "9:16" && (dLayout === "split_tb" || dLayout === "auto_tb")) { setDLayout("single"); toast.error("Stacked is only available for 9:16 output"); } setDAspect(v); }} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
                 <option value="9:16">9:16</option><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="4:3">4:3</option>
@@ -862,7 +957,7 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
               <div className="spinner" style={{ width: 22, height: 22, borderWidth: 3, flexShrink: 0 }} />
               <div style={{ fontSize: "0.85rem", color: "#ccc" }}>
                 <b style={{ color: "#fff" }}>Analyzing…</b> {dPlan?.progress_message || "Working on your narration…"}
-                {typeof dPlan?.progress === "number" && dPlan.progress > 0 ? ` (${dPlan.progress}%)` : ""}
+                {typeof dPlan?.progress === "number" && dPlan.progress > 0 ? ` (${dPlan.progress}%)` : ""} <ElapsedTimer from={dPlan?.created_at || dPlan?.started_at || dPlanningSince} />
                 <div style={{ fontSize: "0.72rem", color: "#888", marginTop: "0.15rem" }}>Checkpoints are saved per stage — if the AI spikes, Retry resumes where it stopped instead of starting over.</div>
               </div>
             </div>
@@ -1079,7 +1174,7 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
 
           {!dPlan?.edl && dJobId && !dPlanning && !dPlan?.provider_error && (
             <div style={card}>
-              <div style={{ fontSize: "0.85rem", color: "#ccc" }}>Analyzing… status: <b style={{ color: "#fff" }}>{dPlan?.task_status || dPlan?.status || "queued"}</b>{dPlan?.progress_message ? ` — ${dPlan.progress_message}` : ""}</div>
+              <div style={{ fontSize: "0.85rem", color: "#ccc" }}>Analyzing… status: <b style={{ color: "#fff" }}>{dPlan?.task_status || dPlan?.status || "queued"}</b>{dPlan?.progress_message ? ` — ${dPlan.progress_message}` : ""} <ElapsedTimer from={dPlan?.created_at || dPlan?.started_at || dPlanningSince} /></div>
             </div>
           )}
         </div>

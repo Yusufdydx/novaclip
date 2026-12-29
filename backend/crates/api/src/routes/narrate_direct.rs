@@ -26,6 +26,19 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/import-drive-tracking", post(import_drive_tracking))
 }
 
+/// Rough download-size estimate per quality cap (disk-gate sizing).
+pub fn estimated_download_bytes(quality: &str) -> u64 {
+    match quality {
+        "480" => 200_000_000,
+        "720" => 350_000_000,
+        "1080" => 600_000_000,
+        "1440" => 900_000_000,
+        "2160" => 2_000_000_000,
+        "best" => 2_500_000_000,
+        _ => 1_400_000_000,
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateJobRequest {
     url: String,
@@ -84,10 +97,14 @@ async fn create_job(
         _ => "single",
     };
     let source_quality = match req.source_quality.as_deref() {
+        Some("480") => "480",
         Some("720") => "720",
         Some("1080") => "1080",
+        Some("1440") => "1440",
+        Some("2160") => "2160",
         _ => "best",
     };
+    let _estimated_bytes = estimated_download_bytes(source_quality);
     let task_id = Uuid::new_v4();
     let id_str = task_id.to_string();
     let gemini_key = req.gemini_key.clone().filter(|k| !k.trim().is_empty())

@@ -27,11 +27,28 @@ services:
       STT_PROVIDER: ${STT_PROVIDER:-deepgram}
       MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,https://456.licofy.com}
+      DESIGN_API_URL: http://design:8080
+      DESIGN_DATA_DIR: /app/design-data
       PORT: 8000
     volumes:
       - sqlite_data:/app/data
       - media_data:/app/outputs
       - temp_data:/app/temp
+      - design_data:/app/design-data
+    depends_on:
+      - design
+
+  design:
+    build:
+      context: ./design
+      dockerfile: Dockerfile
+    environment:
+      PORT: 8080
+      OUT_DIR: /app/design-data/outputs
+      SRC_DIRS: /app/design-data/inputs:/app/design/public
+      REMOTION_PUBLIC_KEY: ${REMOTION_PUBLIC_KEY:-}
+    volumes:
+      - design_data:/app/design-data
 
   frontend:
     build:
@@ -46,3 +63,4 @@ volumes:
   sqlite_data:
   media_data:
   temp_data:
+  design_data:

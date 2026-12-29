@@ -205,10 +205,17 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
     window.location.reload();
   };
 
-  const copyUrl = (e: React.MouseEvent) => {
+  const copyUrl = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(window.location.origin + fileUrl);
-    toast.success("URL copied!");
+    // Named-file URL (ends in .mp4) so external tools accept it as a direct
+    // media link; the plain clipFileUrl has no filename and gets rejected.
+    const link = `${window.location.origin}/tasks/${taskId}/clips/${clip.id}/file/${clip.filename}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      toast.success("Direct .mp4 link copied (no login needed)");
+    } catch {
+      toast.error(`Copy failed — link: ${link}`);
+    }
   };
 
   const viralityColor = clip.virality_score >= 80 ? "#22c55e" : clip.virality_score >= 60 ? "var(--accent)" : clip.virality_score >= 40 ? "#f59e0b" : "#ef4444";
@@ -319,6 +326,9 @@ function ClipCard({ clip, taskId, aspectRatio, isSelected, onSelect, onPublish }
           <a href={fileUrl} download={clip.filename} onClick={(e) => e.stopPropagation()} className="btn btn-primary btn-sm" style={{ flex: 1, background: "var(--accent)", color: "#000", fontWeight: 700 }}>
             <Download size={13} /> Download
           </a>
+          <button className="btn btn-ghost btn-sm" onClick={copyUrl} title="Copy direct .mp4 link (ends in the filename, no login needed)" style={{ color: "#22d3ee", display: "flex", alignItems: "center", gap: "0.3rem", flexShrink: 0, padding: "0.5rem 0.75rem" }}>
+            <Copy size={13} /> Copy link
+          </button>
           <button className="btn btn-ghost btn-sm" onClick={(e) => { e.stopPropagation(); onPublish(); }} title="Publish to social" style={{ background: "rgba(244,63,94,0.12)", color: "#fb7185", display: "flex", alignItems: "center", gap: "0.3rem", flexShrink: 0, padding: "0.5rem 0.75rem" }}>
             <Upload size={13} /> Publish
           </button>

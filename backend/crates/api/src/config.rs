@@ -20,6 +20,8 @@ pub struct Config {
     pub spaces_public_url: Option<String>,
     pub max_concurrent_jobs: usize,
     pub job_timeout_seconds: u64,
+    pub design_api_url: String,
+    pub design_data_dir: String,
 }
 
 impl Config {
@@ -57,6 +59,10 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10800),
+            design_api_url: env::var("DESIGN_API_URL")
+                .unwrap_or_else(|_| "http://design:8080".into()),
+            design_data_dir: env::var("DESIGN_DATA_DIR")
+                .unwrap_or_else(|_| "/app/design-data".into()),
         })
     }
 }

@@ -4,6 +4,7 @@ import { ArrowLeft, ExternalLink, Trash2, Search, Play, X, Video, Film, Wand2, R
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
 import { api, API_BASE } from "@/lib/api";
+import ElapsedTimer from "@/components/ElapsedTimer";
 
 interface TaskSummary {
   id: string;
@@ -42,6 +43,7 @@ function timeAgo(iso: string) {
 export default function History() {
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [firstClipMap, setFirstClipMap] = useState<Record<string, string>>({});
+  const [firstClipFileMap, setFirstClipFileMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "studio" | "novaedit" | "repurpose" | "narrate" | "clipper">("all");
@@ -83,6 +85,37 @@ export default function History() {
     setRetryingId("");
   };
 
+  // Copy the direct (named-file, no-login) .mp4 link for a task's first
+  // clip. Errored / still-running / zero-clip tasks have nothing to copy.
+  const copyTaskMp4Link = async (task: TaskSummary) => {
+    if (isFailed(task.status) || (task.clips_count || 0) === 0) {
+      toast.error("No clip available for this task");
+      return;
+    }
+    try {
+      let clipId = firstClipMap[task.id];
+      let filename = firstClipFileMap[task.id];
+      if (!clipId || !filename) {
+        const details = await api.getTask(task.id);
+        clipId = details.clips?.[0]?.id;
+        filename = details.clips?.[0]?.filename;
+        if (clipId && filename) {
+          setFirstClipMap((m) => ({ ...m, [task.id]: clipId as string }));
+          setFirstClipFileMap((m) => ({ ...m, [task.id]: filename as string }));
+        }
+      }
+      if (!clipId || !filename) {
+        toast.error("No clip available for this task");
+        return;
+      }
+      const link = `${window.location.origin}/tasks/${task.id}/clips/${clipId}/file/${filename}`;
+      await navigator.clipboard.writeText(link);
+      toast.success("Direct .mp4 link copied (no login needed)");
+    } catch (e: any) {
+      toast.error(e?.message || "Copy failed");
+    }
+  };
+
   const loadTasks = async (silent = false) => {
     try {
       const r = await api.listTasks();
@@ -96,6 +129,7 @@ export default function History() {
           if (t.status === "completed" && !next[t.id]) {
             api.getTask(t.id).then((details) => {
               if (details.clips?.[0]?.id) setFirstClipMap((m) => ({ ...m, [t.id]: details.clips[0].id }));
+              if (details.clips?.[0]?.filename) setFirstClipFileMap((m) => ({ ...m, [t.id]: details.clips[0].filename }));
             }).catch(() => {});
           }
         }
@@ -399,7 +433,7 @@ export default function History() {
                       <div style={{ background: "#09090c", height: "6px", borderRadius: "3px", overflow: "hidden" }}>
                         <div style={{ width: `${task.progress || 0}%`, background: theme.accent, height: "100%", transition: "width 0.4s ease-out" }} />
                       </div>
-                      <div style={{ fontSize: "0.72rem", color: "#aaa", marginTop: "0.25rem" }}>{task.progress || 0}%{task.progress_message ? ` — ${task.progress_message}` : ""}</div>
+                      <div style={{ fontSize: "0.72rem", color: "#aaa", marginTop: "0.25rem" }}>{task.progress || 0}%{task.progress_message ? ` — ${task.progress_message}` : ""} <ElapsedTimer from={task.created_at} /></div>
                     </div>
                   )}
                   {(task.status === "error" || task.status === "failed") && (
@@ -432,6 +466,14 @@ export default function History() {
                       <RefreshCw size={13} /> {retryingId === task.id ? "Retrying…" : "Retry"}
                     </button>
                   )}
+                  <button
+                    className="btn btn-ghost btn-icon btn-sm"
+                    onClick={(e) => { e.stopPropagation(); copyTaskMp4Link(task); }}
+                    title={isFailed(task.status) || (task.clips_count || 0) === 0 ? "No clip available for this task" : "Copy direct .mp4 link (no login needed)"}
+                    style={{ color: "#22d3ee", opacity: isFailed(task.status) || (task.clips_count || 0) === 0 ? 0.35 : 1, flexShrink: 0 }}
+                  >
+                    <Link2 size={14} />
+                  </button>
                   <button
                     className="btn btn-ghost btn-icon btn-sm"
                     onClick={(e) => openDelete(task, e)}

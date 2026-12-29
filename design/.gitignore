@@ -1,0 +1,5 @@
+node_modules/
+outputs/
+public/inputs/*
+!public/inputs/.gitkeep
+*.log

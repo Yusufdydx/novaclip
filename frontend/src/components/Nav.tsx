@@ -1,10 +1,10 @@
 import { useState, useEffect } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { History, Settings, Github, Scissors, Film, Wand2, Megaphone, Youtube, Mic } from "lucide-react";
+import { History, Settings, Github, Scissors, Film, Wand2, Megaphone, Youtube, Mic, Clapperboard } from "lucide-react";
 import { SettingsModal } from "./SettingsModal";
 import { GitHubStars } from "./GitHubStars";
 
-type Mode = "clipper" | "studio" | "novaedit" | "repurpose" | "youtube" | "narrate";
+type Mode = "clipper" | "studio" | "novaedit" | "repurpose" | "youtube" | "narrate" | "design";
 
 export default function Nav() {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -15,6 +15,7 @@ export default function Nav() {
     if (location.pathname === "/novaedit") return "novaedit";
     if (location.pathname === "/repurpose") return "repurpose";
     if (location.pathname === "/narration") return "narrate";
+    if (location.pathname === "/design") return "design";
     if (location.pathname === "/youtube") return "youtube";
     return "clipper";
   });
@@ -35,6 +36,8 @@ export default function Nav() {
       setMode("repurpose");
       } else if (location.pathname === "/narration") {
       setMode("narrate");
+      } else if (location.pathname === "/design") {
+      setMode("design");
       } else if (location.pathname === "/youtube") {
       setMode("youtube");
       } else if (location.pathname.startsWith("/task/")) {
@@ -70,6 +73,7 @@ export default function Nav() {
       repurpose: { background: "#f43f5e", color: "#fff", glow: "rgba(244,63,94,0.28)" },
       youtube: { background: "#ef4444", color: "#fff", glow: "rgba(239,68,68,0.35)" },
       narrate: { background: "#10b981", color: "#fff", glow: "rgba(16,185,129,0.28)" },
+      design: { background: "#22d3ee", color: "#001014", glow: "rgba(34,211,238,0.28)" },
     }[tab];
 
     return {
@@ -127,6 +131,9 @@ export default function Nav() {
               </Link>
               <Link to="/narration" style={tabStyle("narrate")}>
                 <Mic size={14} /> Narrate
+              </Link>
+              <Link to="/design" style={tabStyle("design")}>
+                <Clapperboard size={14} /> Design
               </Link>
             </div>
           </div>

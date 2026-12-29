@@ -26,11 +26,27 @@ services:
       TEMP_DIR: /app/temp
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,https://456.licofy.com}
       PUBLIC_URL: ${PUBLIC_URL:-https://456.licofy.com}
+      DESIGN_API_URL: http://design:8080
+      DESIGN_DATA_DIR: /app/design-data
       PORT: 8000
     volumes:
       - sqlite_data:/app/data
       - media_data:/app/outputs
       - temp_data:/app/temp
+      - design_data:/app/design-data
+    restart: unless-stopped
+    depends_on:
+      - design
+
+  design:
+    image: ${NOVACLIP_DESIGN_IMAGE:?set NOVACLIP_DESIGN_IMAGE to your GHCR diet design image}
+    environment:
+      PORT: 8080
+      OUT_DIR: /app/design-data/outputs
+      SRC_DIRS: /app/design-data/inputs:/app/design/public
+      REMOTION_PUBLIC_KEY: ${REMOTION_PUBLIC_KEY:-}
+    volumes:
+      - design_data:/app/design-data
     restart: unless-stopped
 
   frontend:
@@ -45,3 +61,4 @@ volumes:
   sqlite_data:
   media_data:
   temp_data:
+  design_data:
