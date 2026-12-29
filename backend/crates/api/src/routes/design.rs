@@ -29,13 +29,14 @@ pub fn design_router() -> Router<AppState> {
         .route("/design/jobs", post(create_job).get(list_jobs))
         .route("/design/jobs/{id}", get(get_job).delete(delete_job))
         .route("/design/jobs/{id}/spec", post(generate_spec))
+        .route("/design/jobs/{id}/plan-chat", post(plan_chat))
         .route("/design/jobs/{id}/stills", post(render_stills))
         .route("/design/jobs/{id}/render", post(start_render))
         .route("/design/{id}/file/{filename}", get(serve_design_file))
         .route("/design/sources", get(list_sources))
 }
 
-const JOB_COLUMNS: &str = "id, source_mode, source_task_id, source_clip_id, source_url, source_file, brief, caption_style, quality, status, spec_json, stills_json, render_id, output_file, error, created_at, updated_at, spec_source";
+const JOB_COLUMNS: &str = "id, source_mode, source_task_id, source_clip_id, source_url, source_file, brief, caption_style, quality, status, spec_json, stills_json, render_id, output_file, error, created_at, updated_at, spec_source, plan_chat_json";
 
 fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let parse = |col: &str| -> Value {
@@ -65,6 +66,7 @@ fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
         "spec_source": row.get::<Option<String>, _>("spec_source"),
+        "plan_chat": parse("plan_chat_json"),
     })
 }
 
@@ -579,6 +581,144 @@ fn apply_overrides(spec_obj: &mut Map<String, Value>, overrides: &Map<String, Va
     }
 }
 
+/// Apply an AI-produced spec object (generation or chat revision) onto a
+/// base spec, field-by-field through the same sanitisers. Unknown keys are
+/// recorded in `warnings`; captionStyle stays user-authoritative.
+fn apply_ai_spec(obj: &mut Map<String, Value>, g: &Map<String, Value>, duration: f64) {
+    const KNOWN_KEYS: &[&str] = &[
+        "hookTitle", "hookUntilSec", "accentColor", "titleColor",
+        "backgroundColor", "captionStyle", "captions", "lowerThird",
+        "zoomSegments", "callouts", "shakeSegments",
+    ];
+    for key in g.keys() {
+        if !KNOWN_KEYS.contains(&key.as_str()) {
+            push_warning(obj, format!("ignored unknown field: {}", key));
+        }
+    }
+    if let Some(v) = g.get("hookTitle").and_then(|v| v.as_str()) {
+        if !v.trim().is_empty() { obj.insert("hookTitle".into(), json!(truncate_chars(v.trim(), 120))); }
+    }
+    if let Some(v) = g.get("hookUntilSec").and_then(|v| v.as_f64()) {
+        obj.insert("hookUntilSec".into(), json!(v.clamp(0.5, duration.max(0.5))));
+    }
+    for key in ["accentColor", "titleColor", "backgroundColor"] {
+        if let Some(v) = g.get(key).and_then(|v| v.as_str()) {
+            if is_hex_color(v) { obj.insert(key.into(), json!(v)); }
+        }
+    }
+    if let Some(v) = g.get("captions") {
+        if let Some(c) = sanitize_captions(v, duration) { obj.insert("captions".into(), c); }
+    }
+    match g.get("lowerThird") {
+        Some(Value::Null) => { obj.insert("lowerThird".into(), Value::Null); }
+        Some(lt) => {
+            if let Some(sanitized) = sanitize_lower_third(lt, duration) {
+                obj.insert("lowerThird".into(), sanitized);
+            }
+        }
+        None => {}
+    }
+    if let Some(v) = g.get("zoomSegments") {
+        if let Some(z) = sanitize_zoom_segments(v, duration) { obj.insert("zoomSegments".into(), z); }
+    }
+    if let Some(v) = g.get("callouts") {
+        if let Some(c) = sanitize_callouts(v, duration) { obj.insert("callouts".into(), c); }
+    }
+    if let Some(v) = g.get("shakeSegments") {
+        if let Some(s) = sanitize_shake_segments(v, duration) { obj.insert("shakeSegments".into(), s); }
+    }
+}
+
+/// Timestamped transcript phrases for AI prompts, from the source task's
+/// stored word timings (Narrate-Direct plan words, else clip words).
+/// Empty string when no word timings are available. Times are as stored
+/// (clip-relative for clip words, source-relative for direct plans).
+async fn transcript_context(
+    state: &AppState,
+    source_task_id: Option<&str>,
+    source_clip_id: Option<&str>,
+) -> String {
+    let mut raw: Option<String> = None;
+    if let Some(tid) = source_task_id {
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT source_words_json FROM narrate_direct_plans WHERE task_id = ?",
+        )
+        .bind(tid)
+        .fetch_optional(&state.db)
+        .await
+        {
+            raw = row.get::<Option<String>, _>(0);
+        }
+    }
+    if raw.is_none() {
+        if let Some(cid) = source_clip_id {
+            if let Ok(Some(row)) = sqlx::query(
+                "SELECT words_json FROM generated_clips WHERE id = ?",
+            )
+            .bind(cid)
+            .fetch_optional(&state.db)
+            .await
+            {
+                raw = row.get::<Option<String>, _>(0);
+            }
+        }
+    }
+    if raw.is_none() {
+        if let Some(tid) = source_task_id {
+            if let Ok(Some(row)) = sqlx::query(
+                "SELECT words_json FROM generated_clips WHERE task_id = ? ORDER BY clip_order ASC LIMIT 1",
+            )
+            .bind(tid)
+            .fetch_optional(&state.db)
+            .await
+            {
+                raw = row.get::<Option<String>, _>(0);
+            }
+        }
+    }
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else { return String::new() };
+    let Ok(Value::Array(words)) = serde_json::from_str::<Value>(&raw) else { return String::new() };
+    let mut lines: Vec<String> = Vec::new();
+    let mut phrase: Vec<String> = Vec::new();
+    let mut p_start = 0.0f64;
+    let mut p_end = 0.0f64;
+    let mut last_end: Option<f64> = None;
+    let mut flush = |phrase: &mut Vec<String>, lines: &mut Vec<String>, start: f64, end: f64| {
+        if !phrase.is_empty() {
+            lines.push(format!("[{:.1}-{:.1}] {}", start, end, phrase.join(" ")));
+            phrase.clear();
+        }
+    };
+    for w in &words {
+        let Some(text) = w.get("punctuated_word").and_then(|v| v.as_str())
+            .or_else(|| w.get("word").and_then(|v| v.as_str()))
+            .or_else(|| w.get("text").and_then(|v| v.as_str()))
+        else { continue };
+        let start = w.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let end = w.get("end").and_then(|v| v.as_f64()).unwrap_or(start);
+        if phrase.is_empty() { p_start = start; }
+        if last_end.map(|le| start - le > 0.7).unwrap_or(false) && !phrase.is_empty() {
+            flush(&mut phrase, &mut lines, p_start, p_end);
+            p_start = start;
+        }
+        phrase.push(text.trim().to_string());
+        p_end = end;
+        last_end = Some(end);
+        let sentence_end = text.trim_end().ends_with(['.', '!', '?']);
+        if sentence_end || phrase.len() >= 14 {
+            flush(&mut phrase, &mut lines, p_start, p_end);
+        }
+    }
+    flush(&mut phrase, &mut lines, p_start, p_end);
+    let mut out = String::new();
+    for line in lines {
+        if out.len() + line.len() > 6000 { break; }
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str(&line);
+    }
+    out
+}
+
 async fn generate_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -694,60 +834,29 @@ async fn generate_spec(
             captions (array of {text,start,end} seconds within duration), \
             lowerThird (null or {name,role,fromSec,toSec}), zoomSegments (array of {fromSec,toSec,scale}), \
             callouts (array of {text,fromSec,toSec,x,y} with x,y fractions 0..1), \
-            shakeSegments (array of {fromSec,toSec}). No markdown, no extra keys.";
+            shakeSegments (array of {fromSec,toSec}). No markdown, no extra keys. \
+            When a timestamped transcript is provided, base captions on its EXACT phrases and timestamps, \
+            and anchor zoomSegments/callouts/lowerThird to the moments the transcript describes.";
+        let transcript = transcript_context(
+            &state,
+            row.get::<Option<String>, _>("source_task_id").as_deref(),
+            row.get::<Option<String>, _>("source_clip_id").as_deref(),
+        ).await;
+        let transcript_part = if transcript.is_empty() {
+            "(none available)".to_string()
+        } else {
+            transcript
+        };
         let user = format!(
-            "mode={}\nbrief={}\nsource_title={}\ndurationInSeconds={}\nwidth={} height={} (quality {})\ncaptionStyle={}",
-            source_mode, brief, source_title, duration, width, height, quality, caption_style
+            "mode={}\nbrief={}\nsource_title={}\ndurationInSeconds={}\nwidth={} height={} (quality {})\ncaptionStyle={}\ntranscript:\n{}",
+            source_mode, brief, source_title, duration, width, height, quality, caption_style, transcript_part
         );
         spec_source = "fallback";
         if let Ok(gemini) = gemini_json(&state, system, user).await {
             if let Some(g) = gemini.as_object() {
                 spec_source = "gemini";
                 let obj = spec.as_object_mut().expect("spec object");
-                const KNOWN_KEYS: &[&str] = &[
-                    "hookTitle", "hookUntilSec", "accentColor", "titleColor",
-                    "backgroundColor", "captionStyle", "captions", "lowerThird",
-                    "zoomSegments", "callouts", "shakeSegments",
-                ];
-                for key in g.keys() {
-                    if !KNOWN_KEYS.contains(&key.as_str()) {
-                        push_warning(obj, format!("ignored unknown field: {}", key));
-                    }
-                }
-                if let Some(v) = g.get("hookTitle").and_then(|v| v.as_str()) {
-                    if !v.trim().is_empty() { obj.insert("hookTitle".into(), json!(truncate_chars(v.trim(), 120))); }
-                }
-                if let Some(v) = g.get("hookUntilSec").and_then(|v| v.as_f64()) {
-                    obj.insert("hookUntilSec".into(), json!(v.clamp(0.5, duration.max(0.5))));
-                }
-                for key in ["accentColor", "titleColor", "backgroundColor"] {
-                    if let Some(v) = g.get(key).and_then(|v| v.as_str()) {
-                        if is_hex_color(v) { obj.insert(key.into(), json!(v)); }
-                    }
-                }
-                // captionStyle is user-authoritative: ignore Gemini's value,
-                // keep the row's caption_style already in the fallback spec.
-                if let Some(v) = g.get("captions") {
-                    if let Some(c) = sanitize_captions(v, duration) { obj.insert("captions".into(), c); }
-                }
-                match g.get("lowerThird") {
-                    Some(Value::Null) => { obj.insert("lowerThird".into(), Value::Null); }
-                    Some(lt) => {
-                        if let Some(sanitized) = sanitize_lower_third(lt, duration) {
-                            obj.insert("lowerThird".into(), sanitized);
-                        }
-                    }
-                    None => {}
-                }
-                if let Some(v) = g.get("zoomSegments") {
-                    if let Some(z) = sanitize_zoom_segments(v, duration) { obj.insert("zoomSegments".into(), z); }
-                }
-                if let Some(v) = g.get("callouts") {
-                    if let Some(c) = sanitize_callouts(v, duration) { obj.insert("callouts".into(), c); }
-                }
-                if let Some(v) = g.get("shakeSegments") {
-                    if let Some(s) = sanitize_shake_segments(v, duration) { obj.insert("shakeSegments".into(), s); }
-                }
+                apply_ai_spec(obj, g, duration);
             }
         }
 
@@ -849,6 +958,128 @@ async fn generate_spec(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(json!({"job": fetch_job(&state, &id).await?, "spec_source": spec_source})))
+}
+
+#[derive(Deserialize)]
+struct PlanChatRequest {
+    message: String,
+    #[allow(dead_code)]
+    gemini_key: Option<String>,
+}
+
+/// Planning-chat revision loop: the user instructs in natural language, the
+/// AI replies with a plain-language summary of its plan plus a FULL revised
+/// spec (validated by the same sanitisers as generation). The revised spec
+/// replaces the job's spec (spec_source="chat") and stills are invalidated;
+/// the user approves by proceeding to stills/render, or keeps revising.
+/// History persists in plan_chat_json.
+async fn plan_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<PlanChatRequest>>,
+) -> Result<Json<Value>, ApiErr> {
+    let req = body.ok_or_else(|| err(StatusCode::BAD_REQUEST, "message is required"))?.0;
+    let message = req.message.trim().to_string();
+    if message.is_empty() || message.chars().count() > 2000 {
+        return Err(err(StatusCode::BAD_REQUEST, "message must be 1-2000 characters"));
+    }
+    let row = fetch_row(&state, &id).await?;
+    let status: String = row.get("status");
+    if status == "rendering" {
+        return Err(err(StatusCode::CONFLICT, "Job is rendering — revise after it finishes, or delete the job"));
+    }
+    let brief: String = row.get("brief");
+    let caption_style: String = row.get("caption_style");
+    let source_file: Option<String> = row.get("source_file");
+    let existing_spec: Value = row.get::<Option<String>, _>("spec_json")
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object())
+        .ok_or_else(|| err(StatusCode::CONFLICT, "Generate a spec first, then revise it here"))?;
+    let mut history: Vec<Value> = row.get::<Option<String>, _>("plan_chat_json")
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+        .unwrap_or_default();
+
+    let mut duration = existing_spec.get("durationInSeconds").and_then(|v| v.as_f64()).unwrap_or(8.0);
+    if let Some(sf) = &source_file {
+        if let Ok(p) = novaclip_worker::pipeline::download::get_video_duration(StdPath::new(sf)).await {
+            if p > 0.0 { duration = p; }
+        }
+    }
+    if duration <= 0.0 { duration = 8.0; }
+
+    let source_title = match row.get::<Option<String>, _>("source_task_id") {
+        Some(tid) => {
+            let t: Option<String> = sqlx::query_scalar("SELECT source_title FROM tasks WHERE id = ?")
+                .bind(&tid).fetch_optional(&state.db).await.ok().flatten();
+            t.unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    let transcript = transcript_context(
+        &state,
+        row.get::<Option<String>, _>("source_task_id").as_deref(),
+        row.get::<Option<String>, _>("source_clip_id").as_deref(),
+    ).await;
+    let transcript_part = if transcript.is_empty() { "(none available)".to_string() } else { transcript };
+
+    let convo: Vec<String> = history.iter().skip(history.len().saturating_sub(10)).filter_map(|m| {
+        let role = m.get("role").and_then(|v| v.as_str())?;
+        let text = m.get("text").and_then(|v| v.as_str())?;
+        Some(format!("{}: {}", role, text))
+    }).collect();
+
+    let system = "You are a short-video design director revising an existing design spec with the user, over chat. \
+        Return ONLY JSON: {\"reply\": string, \"spec\": {...}}. reply: a concise plain-language summary of exactly what you changed and why (2-5 short sentences; mention timings in seconds; say plainly if something requested is not supported). \
+        spec: the FULL revised spec (not a diff) with these keys: hookTitle (string), hookUntilSec (number seconds), accentColor (#RRGGBB), titleColor (#RRGGBB), backgroundColor (#RRGGBB), captionStyle (one of pop|karaoke|beast|minimal|none), captions (array of {text,start,end} seconds within duration), lowerThird (null or {name,role,fromSec,toSec}), zoomSegments (array of {fromSec,toSec,scale}), callouts (array of {text,fromSec,toSec,x,y} with x,y fractions 0..1), shakeSegments (array of {fromSec,toSec}). \
+        Keep fields the user did not ask to change exactly as they are. When a timestamped transcript is provided, base captions on its EXACT phrases and timestamps, and anchor zooms/callouts/lower-third to the moments described. No markdown, no extra keys in spec.";
+    let user = format!(
+        "brief={}\nsource_title={}\ndurationInSeconds={}\ncaptionStyle={}\ntranscript:\n{}\ncurrent spec:\n{}\nconversation so far:\n{}\nuser instruction:\n{}",
+        brief,
+        source_title,
+        duration,
+        caption_style,
+        transcript_part,
+        serde_json::to_string(&existing_spec).unwrap_or_default(),
+        if convo.is_empty() { "(none)".to_string() } else { convo.join("\n") },
+        message,
+    );
+    let env = gemini_json(&state, system, user).await?;
+    let reply_raw = env.get("reply").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let reply = if reply_raw.is_empty() {
+        "Plan updated — check the spec editor, then render stills to approve the look.".to_string()
+    } else {
+        truncate_chars(&reply_raw, 2000)
+    };
+    let raw_spec = env.get("spec").and_then(|v| v.as_object()).cloned()
+        .ok_or_else(|| err(StatusCode::BAD_GATEWAY, "AI reply had no valid spec"))?;
+
+    let mut obj = existing_spec.as_object().cloned()
+        .ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "existing spec is not an object"))?;
+    if !matches!(obj.get("warnings"), Some(Value::Array(_))) {
+        obj.insert("warnings".into(), json!([]));
+    }
+    apply_ai_spec(&mut obj, &raw_spec, duration);
+    if obj.get("captionStyle").and_then(|s| s.as_str()) == Some("none") {
+        obj.insert("captions".into(), json!([]));
+    }
+    let spec = Value::Object(obj);
+    let spec_str = serde_json::to_string(&spec).unwrap_or_default();
+
+    history.push(json!({"role": "user", "text": message}));
+    history.push(json!({"role": "assistant", "text": reply.clone()}));
+    let chat_str = serde_json::to_string(&history).unwrap_or_default();
+
+    sqlx::query("UPDATE design_jobs SET spec_json = ?, spec_source = 'chat', plan_chat_json = ?, stills_json = NULL, status = 'spec_ready', error = NULL, updated_at = datetime('now') WHERE id = ?")
+        .bind(&spec_str)
+        .bind(&chat_str)
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({"job": fetch_job(&state, &id).await?, "reply": reply})))
 }
 
 fn basename_of(path: &str) -> Option<String> {

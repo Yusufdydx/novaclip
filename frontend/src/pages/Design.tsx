@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
-import { Clapperboard, Sparkles, Image as ImageIcon, Check, Download, Link2, RefreshCw, Trash2, Plus } from "lucide-react";
+import { Clapperboard, Sparkles, Image as ImageIcon, Check, Download, Link2, RefreshCw, Trash2, Plus, MessageSquare, Send } from "lucide-react";
 import { toast } from "sonner";
 import { API_BASE } from "../lib/api";
 import ElapsedTimer from "../components/ElapsedTimer";
@@ -153,6 +153,7 @@ export default function Design() {
   const [editor, setEditor] = useState<any>(() => emptyEditor());
   const [busy, setBusy] = useState("");
   const [copied, setCopied] = useState(false);
+  const [chatDraft, setChatDraft] = useState("");
 
   const [jobs, setJobs] = useState<any[]>([]);
   const [job, setJob] = useState<any>(null);
@@ -321,6 +322,29 @@ export default function Design() {
     finally { setBusy(""); }
   };
 
+  const sendPlanChat = async () => {
+    const msg = chatDraft.trim();
+    if (!job?.id || !msg) return;
+    setBusy("AI is revising the plan…");
+    setChatDraft("");
+    try {
+      const r = await fetch(`${API_BASE}/design/jobs/${job.id}/plan-chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: msg, ...(geminiKey() ? { gemini_key: geminiKey() } : {}) }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(errMsg(d, "AI revision failed", r.status));
+      await applySpecJob(job.id, unwrapJob(d));
+      toast.success("Plan revised — check the spec below, then approve via stills/render");
+      refreshJobs();
+    } catch (e: any) {
+      toast.error(e.message || "AI revision failed");
+      setChatDraft(msg);
+    }
+    finally { setBusy(""); }
+  };
+
   const regenerateSpec = async () => {
     if (!job?.id) return;
     setBusy("Regenerating spec…");
@@ -463,6 +487,7 @@ export default function Design() {
   });
 
   const specSource = job?.spec_source || spec?.spec_source || null;
+  const planChat: any[] = Array.isArray(job?.plan_chat) ? job.plan_chat : (parseJSON(job?.plan_chat) || []);
   const specWarnings: string[] = Array.isArray(spec?.warnings) ? spec.warnings.filter((w: any) => typeof w === "string" && w) : [];
   const editorDisabled = !!busy || isRendering;
   const miniLabel: CSSProperties = { display: "block", fontSize: "0.68rem", color: "#888", fontWeight: 700, marginBottom: "0.2rem" };
@@ -657,6 +682,42 @@ export default function Design() {
                       Ignored from prompt: {specWarnings.join(" · ")}
                     </div>
                   )}
+                  <div style={{ marginBottom: "1rem", background: "#0b0b10", border: "1px solid rgba(34,211,238,0.25)", borderRadius: "10px", padding: "0.85rem 0.95rem" }}>
+                    <label style={labelStyle}><MessageSquare size={15} color="#22d3ee" /> Plan with AI — chat to revise this spec</label>
+                    <div style={{ fontSize: "0.75rem", color: "#888", marginBottom: "0.6rem", lineHeight: 1.5 }}>
+                      Tell the AI what to change in plain language. It replies with its plan and updates the spec below (check it, then approve via preview stills → render, or keep revising). Delete the job anytime to cancel.
+                    </div>
+                    {planChat.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem", marginBottom: "0.7rem", maxHeight: "280px", overflowY: "auto" }}>
+                        {planChat.map((m: any, i: number) => (
+                          <div key={i} style={{
+                            alignSelf: m.role === "user" ? "flex-end" : "flex-start",
+                            maxWidth: "92%", padding: "0.5rem 0.7rem", borderRadius: "10px",
+                            background: m.role === "user" ? "rgba(167,139,250,0.16)" : "rgba(255,255,255,0.05)",
+                            border: `1px solid ${m.role === "user" ? "rgba(167,139,250,0.35)" : "rgba(255,255,255,0.1)"}`,
+                            fontSize: "0.8rem", color: "#ddd", whiteSpace: "pre-wrap", lineHeight: 1.5,
+                          }}>
+                            <div style={{ fontSize: "0.65rem", fontWeight: 800, color: m.role === "user" ? "#a78bfa" : "#22d3ee", marginBottom: "0.2rem", textTransform: "uppercase" }}>{m.role === "user" ? "You" : "AI plan"}</div>
+                            {String(m.text || "")}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <textarea
+                      className="input" rows={2} value={chatDraft}
+                      onChange={(e) => setChatDraft(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendPlanChat(); } }}
+                      disabled={!!busy || isRendering}
+                      placeholder={'e.g. "Shorten the hook to 2 seconds, remove captions after 0:20, zoom in where he shows the price"'}
+                      style={{ fontSize: "0.82rem", resize: "vertical" }}
+                    />
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", marginTop: "0.55rem" }}>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={sendPlanChat} disabled={!!busy || isRendering || !chatDraft.trim()} style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
+                        <Send size={14} /> {busy === "AI is revising the plan…" ? "AI is thinking…" : "Send revision"}
+                      </button>
+                      <span style={{ fontSize: "0.7rem", color: "#666" }}>Ctrl/Cmd+Enter to send</span>
+                    </div>
+                  </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem", fontSize: "0.85rem", color: "#ccc" }}>
                     {specHook && <div><span style={{ color: "#888" }}>Hook:</span> <b style={{ color: "#fff" }}>{specHook}</b></div>}
                     {specDuration !== undefined && specDuration !== null && <div><span style={{ color: "#888" }}>Duration:</span> {Math.round(Number(specDuration))}s</div>}
