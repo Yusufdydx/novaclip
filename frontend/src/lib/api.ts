@@ -51,6 +51,31 @@ export const api = {
     return d;
   },
 
+  async exportJobToDrive(jobId: string) {
+    const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/export-drive`, { method: "POST" });
+    const d = await r.json().catch(() => ({} as any));
+    if (!r.ok) throw new Error(d.error || "Export failed to start");
+    return d;
+  },
+
+  async getExportStatus(jobId: string, exportId: string) {
+    const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/export-drive/${exportId}/status`);
+    const d = await r.json().catch(() => ({} as any));
+    if (!r.ok) throw new Error(d.error || "Export status failed");
+    return d;
+  },
+
+  async cancelExport(jobId: string, exportId: string) {
+    await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/export-drive/${exportId}/cancel`, { method: "POST" }).catch(() => {});
+  },
+
+  async importJobTrackingFromDrive(jobId: string) {
+    const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/import-drive-tracking`, { method: "POST" });
+    const d = await r.json().catch(() => ({} as any));
+    if (!r.ok) throw new Error(d.error || "Drive import failed");
+    return d;
+  },
+
   async cancelTask(id: string) {
     const r = await fetch(`${API_BASE}/tasks/${id}/cancel`, { method: "POST" });
     return r.ok;

@@ -20,6 +20,10 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/frame", get(evidence_frame))
         .route("/narrate-direct/jobs/{id}/segment-bundle", get(segment_bundle))
         .route("/narrate-direct/jobs/{id}/job-bundle", get(job_bundle))
+        .route("/narrate-direct/jobs/{id}/export-drive", post(export_drive_start))
+        .route("/narrate-direct/jobs/{id}/export-drive/{export_id}/status", get(export_drive_status))
+        .route("/narrate-direct/jobs/{id}/export-drive/{export_id}/cancel", post(export_drive_cancel))
+        .route("/narrate-direct/jobs/{id}/import-drive-tracking", post(import_drive_tracking))
 }
 
 #[derive(Deserialize)]
@@ -473,13 +477,9 @@ async fn segment_bundle(
 /// P12: whole-job Colab bundle — every evidence span + every composed
 /// narration visual in one zip; the notebook loops all files and returns
 /// one multi-tracking JSON to import in the review.
-async fn job_bundle(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
-    use axum::http::HeaderValue;
+async fn build_job_bundle_zip(state: &AppState, id: &str) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {
     use std::io::Write as _;
-    let (_status, source_path_opt, _vo, _ss, _sa, _sp, _def, _m, edl_json, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let (_status, source_path_opt, _vo, _ss, _sa, _sp, _def, _m, edl_json, _pe, _script, _ver) = load_side(state, id).await?;
     let source_path = source_path_opt
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Source video no longer available on server"}))))?;
     let edl: Value = serde_json::from_str(edl_json.as_deref().unwrap_or("{}")).unwrap_or(json!({}));
@@ -658,9 +658,19 @@ async fn job_bundle(
         }
         zw.finish().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
     }
+    Ok(buf.into_inner())
+}
+
+async fn job_bundle(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    use axum::http::HeaderValue;
+    let bytes = build_job_bundle_zip(&state, &id).await?;
+    let short = &id[..8.min(id.len())];
     let disp = HeaderValue::try_from(format!("attachment; filename=\"{}-job-colab-bundle.zip\"", short))
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"job-colab-bundle.zip\""));
-    Ok(([(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/zip")), (axum::http::header::CONTENT_DISPOSITION, disp)], axum::body::Body::from(buf.into_inner())))
+    Ok(([(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/zip")), (axum::http::header::CONTENT_DISPOSITION, disp)], axum::body::Body::from(bytes)))
 }
 
 async fn retry_plan(
@@ -686,4 +696,215 @@ async fn retry_plan(
     state.job_tx.send(uid).await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;
     Ok(Json(json!({"task_id": id, "message": "Planning re-queued"})))
+}
+
+// ---------------------------------------------------------------------------
+// P15: Google Drive export/import (serverless for the user — the VPS uploads
+// to NovaClip/exports/<job-id>/ in the owner's Drive; Colab pulls from there
+// and writes tracking_multi.json back; import reads it from the same folder).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ExportStatus {
+    stage: String,
+    pct: u64,
+    error: Option<String>,
+    done: bool,
+    link: Option<String>,
+    folder: Option<String>,
+    cancelled: bool,
+}
+
+fn exports_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<ExportStatus>>>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<ExportStatus>>>>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn drive_creds() -> Result<(String, String, String), (StatusCode, Json<Value>)> {
+    let g = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    match (g("GOOGLE_CLIENT_ID"), g("GOOGLE_CLIENT_SECRET"), g("GOOGLE_REFRESH_TOKEN")) {
+        (Some(a), Some(b), Some(c)) => Ok((a, b, c)),
+        _ => Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Google Drive is not configured on the server (GOOGLE_CLIENT_ID/SECRET/REFRESH_TOKEN missing)"})))),
+    }
+}
+
+async fn drive_access_token() -> Result<String, String> {
+    let (cid, secret, refresh) = drive_creds().map_err(|e| e.1["error"].as_str().unwrap_or("Drive not configured").to_string())?;
+    let resp = reqwest::Client::new().post("https://oauth2.googleapis.com/token")
+        .form(&[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("client_id", &cid), ("client_secret", &secret)])
+        .send().await.map_err(|e| e.to_string())?;
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    v["access_token"].as_str().map(|s| s.to_string())
+        .ok_or_else(|| format!("Drive token refresh failed: {}", v))
+}
+
+async fn drive_find_or_create_folder(client: &reqwest::Client, token: &str, name: &str, parent: Option<&str>) -> Result<String, String> {
+    let mut q = format!("name='{}' and mimeType='application/vnd.google-apps.folder' and trashed=false", name.replace('\'', "\\'"));
+    if let Some(p) = parent { q.push_str(&format!(" and '{}' in parents", p)); }
+    let resp = client.get("https://www.googleapis.com/drive/v3/files")
+        .bearer_auth(token)
+        .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "5".to_string())])
+        .send().await.map_err(|e| e.to_string())?;
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if let Some(id) = v["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()) {
+        return Ok(id.to_string());
+    }
+    let mut body = json!({"name": name, "mimeType": "application/vnd.google-apps.folder"});
+    if let Some(p) = parent { body["parents"] = json!([p]); }
+    let resp = client.post("https://www.googleapis.com/drive/v3/files")
+        .bearer_auth(token).json(&body).send().await.map_err(|e| e.to_string())?;
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    v["id"].as_str().map(|s| s.to_string())
+        .ok_or_else(|| format!("Drive folder create failed: {}", v))
+}
+
+async fn drive_job_folder(client: &reqwest::Client, token: &str, job_id: &str) -> Result<String, String> {
+    let root = drive_find_or_create_folder(client, token, "NovaClip", None).await?;
+    let exports = drive_find_or_create_folder(client, token, "exports", Some(&root)).await?;
+    drive_find_or_create_folder(client, token, job_id, Some(&exports)).await
+}
+
+fn set_export(id: &str, f: impl FnOnce(&mut ExportStatus)) {
+    let map = exports_store().lock().unwrap();
+    if let Some(slot) = map.get(id) { f(&mut slot.lock().unwrap()); }
+}
+
+async fn export_drive_start(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    drive_creds()?;
+    load_side(&state, &id).await?;
+    let export_id = Uuid::new_v4().to_string();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(ExportStatus {
+        stage: "generating".into(), pct: 2, error: None, done: false, link: None, folder: None, cancelled: false,
+    }));
+    exports_store().lock().unwrap().insert(export_id.clone(), slot.clone());
+    let cancel_map_id = export_id.clone();
+    let job_id = id.clone();
+    tokio::spawn(async move {
+        let res: Result<String, String> = async {
+            // Stage 1: build bundle zip (reuses cached segments when present).
+            set_export(&cancel_map_id, |s| { s.stage = "generating".into(); s.pct = 10; });
+            let bytes = build_job_bundle_zip(&state, &job_id).await
+                .map_err(|e| e.1["error"].as_str().unwrap_or("bundle build failed").to_string())?;
+            set_export(&cancel_map_id, |s| { s.stage = "uploading".into(); s.pct = 40; });
+            let token = drive_access_token().await?;
+            let client = reqwest::Client::new();
+            let folder = drive_job_folder(&client, &token, &job_id).await?;
+            set_export(&cancel_map_id, |s| s.folder = Some(folder.clone()));
+            // Stage 2: resumable chunked upload of bundle.zip.
+            let total = bytes.len() as u64;
+            let init = client.post("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")
+                .bearer_auth(&token)
+                .header("X-Upload-Content-Type", "application/zip")
+                .header("X-Upload-Content-Length", total.to_string())
+                .json(&json!({"name": "bundle.zip", "parents": [folder]}))
+                .send().await.map_err(|e| e.to_string())?;
+            let session = init.headers().get("Location")
+                .ok_or_else(|| "Drive resumable session missing Location".to_string())?
+                .to_str().map_err(|e| e.to_string())?.to_string();
+            let chunk: u64 = 8 * 1024 * 1024;
+            let mut sent: u64 = 0;
+            while sent < total {
+                let end = (sent + chunk).min(total);
+                let part = bytes[sent as usize..end as usize].to_vec();
+                let resp = client.put(&session)
+                    .header("Content-Range", format!("bytes {}-{}/{}", sent, end - 1, total))
+                    .body(part)
+                    .send().await.map_err(|e| e.to_string())?;
+                let st = resp.status().as_u16();
+                if st != 200 && st != 201 && st != 308 {
+                    return Err(format!("Drive upload chunk failed: HTTP {}", st));
+                }
+                sent = end;
+                let pct = 40 + (55 * sent / total.max(1));
+                set_export(&cancel_map_id, |s| s.pct = pct);
+                if slot.lock().unwrap().cancelled { return Err("cancelled".into()); }
+                if st == 200 || st == 201 { break; }
+            }
+            // Small sidecar manifest for the Colab snippet / humans.
+            let sidecar = json!({"task_id": job_id, "bundle": "bundle.zip", "result_expected": "tracking_multi.json",
+                                  "exported_at": chrono::Utc::now().to_rfc3339()});
+            let meta = json!({"name": "manifest-drive.json", "parents": [folder]}).to_string();
+            let boundary = "novaclip_drive_boundary";
+            let mp = format!("--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{m}\r\n--{b}\r\nContent-Type: application/json\r\n\r\n{s}\r\n--{b}--\r\n", b = boundary, m = meta, s = sidecar.to_string());
+            let _ = client.post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+                .bearer_auth(&token)
+                .header("Content-Type", format!("multipart/related; boundary={}", boundary))
+                .body(mp)
+                .send().await;
+            Ok(folder)
+        }.await;
+        let mut s = slot.lock().unwrap();
+        match res {
+            Ok(folder) => {
+                s.stage = "done".into(); s.pct = 100; s.done = true;
+                s.link = Some(format!("https://drive.google.com/drive/folders/{}", folder));
+            }
+            Err(e) => {
+                s.stage = if e == "cancelled" { "cancelled".into() } else { "error".into() };
+                s.done = true; s.error = Some(e);
+            }
+        }
+    });
+    Ok(Json(json!({"export_id": export_id, "job_id": id})))
+}
+
+async fn export_drive_status(
+    Path((_id, export_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let map = exports_store().lock().unwrap();
+    let slot = map.get(&export_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Export not found (server restarted? start a new export)"}))))?;
+    let s = slot.lock().unwrap();
+    Ok(Json(json!({
+        "stage": s.stage, "pct": s.pct, "error": s.error, "done": s.done,
+        "link": s.link, "folder_id": s.folder,
+    })))
+}
+
+async fn export_drive_cancel(
+    Path((_id, export_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let map = exports_store().lock().unwrap();
+    if let Some(slot) = map.get(&export_id) { slot.lock().unwrap().cancelled = true; }
+    Ok(Json(json!({"cancelled": true})))
+}
+
+async fn import_drive_tracking(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    load_side(&state, &id).await?;
+    let token = drive_access_token().await.map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))))?;
+    let client = reqwest::Client::new();
+    let folder = drive_job_folder(&client, &token, &id).await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))))?;
+    let q = format!("'{}' in parents and trashed=false", folder);
+    let resp = client.get("https://www.googleapis.com/drive/v3/files")
+        .bearer_auth(&token)
+        .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "50".to_string())])
+        .send().await.map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
+    let v: Value = resp.json().await.map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
+    let files = v["files"].as_array().cloned().unwrap_or_default();
+    let pick = files.iter().find(|f| {
+        let n = f["name"].as_str().unwrap_or("");
+        n == "tracking_multi.json" || n == "tracking_result.json" || n == "tracking.json"
+    });
+    let (fid, fname) = match pick {
+        Some(f) => (f["id"].as_str().unwrap_or("").to_string(), f["name"].as_str().unwrap_or("").to_string()),
+        None => return Err((StatusCode::NOT_FOUND, Json(json!({"error": "No tracking_multi.json in the job's Drive folder yet — run the Colab snippet first (it saves the result back to the same folder)"})))),
+    };
+    let resp = client.get(format!("https://www.googleapis.com/drive/v3/files/{}", fid))
+        .bearer_auth(&token)
+        .query(&[("alt", "media".to_string())])
+        .send().await.map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
+    let text = resp.text().await.map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))))?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Drive tracking file is not valid JSON: {}", e)}))))?;
+    if parsed.get("segments").is_none() && parsed.get("frames").is_none() {
+        return Err((StatusCode::BAD_GATEWAY, Json(json!({"error": "Drive tracking file has no segments/frames"}))));
+    }
+    Ok(Json(json!({"tracking": parsed, "file_name": fname})))
 }

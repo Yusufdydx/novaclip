@@ -82,6 +82,87 @@ export default function Narrate() {
   const [dPlan, setDPlan] = useState<any>(null);
   const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean; keyframes?: { t: number; x_frac: number }[] }>>({});
   const [cropModalSeg, setCropModalSeg] = useState<number | null>(null);
+  const [driveBusy, setDriveBusy] = useState<"" | "export" | "import">("");
+  const [exportPop, setExportPop] = useState<any>(null); // {exportId, stage, pct, done, error, link}
+  const [snippetCopied, setSnippetCopied] = useState(false);
+  const COLAB_SNIPPET = `# NovaClip via Google Drive — paste into a NEW Colab cell and Run All
+from google.colab import drive
+drive.mount('/content/drive')
+# then open tools/colab_reframe.ipynb cells 2-4:
+# cell 2 picks the newest bundle in MyDrive/NovaClip/exports/<job-id>/ and unzips it
+# cell 4 saves tracking_multi.json back into that same Drive folder
+# back in NovaClip: click "Import tracking from Drive"`;
+  const applyMultiTracking = (multi: any) => {
+    const segs = multi.segments || {};
+    setDPlan((p: any) => {
+      if (!p) return p;
+      let narrOrd = 0;
+      const segments = p.edl.segments.map((x: any) => {
+        if (x.type === "evidence") {
+          const t = segs[`evidence-${x.instruction_index + 1}`];
+          return t?.frames ? { ...x, tracking_rects: t.frames, tracking_pending: false } : x;
+        }
+        if (x.type === "narration") {
+          narrOrd += 1;
+          const t = segs[`narration-${narrOrd}`];
+          return t?.frames ? { ...x, tracking_rects: t.frames, tracking_pending: false } : x;
+        }
+        return x;
+      });
+      return { ...p, edl: { ...p.edl, segments } };
+    });
+  };
+  const startDriveExport = async () => {
+    if (!dJobId || driveBusy) return;
+    setDriveBusy("export");
+    try {
+      const r = await api.exportJobToDrive(dJobId);
+      setExportPop({ exportId: r.export_id, stage: "generating", pct: 2, done: false, error: null, link: null });
+    } catch (err: any) {
+      toast.error(err.message || "Export failed to start");
+      setDriveBusy("");
+    }
+  };
+  const importFromDrive = async () => {
+    if (!dJobId || driveBusy) return;
+    setDriveBusy("import");
+    try {
+      const r = await api.importJobTrackingFromDrive(dJobId);
+      applyMultiTracking(r.tracking);
+      toast.success(`Imported ${r.file_name} from Drive — saved with Save edits & render`);
+    } catch (err: any) {
+      toast.error(err.message || "Drive import failed");
+    } finally {
+      setDriveBusy("");
+    }
+  };
+  const copySnippet = async () => {
+    try {
+      await navigator.clipboard.writeText(COLAB_SNIPPET);
+      setSnippetCopied(true);
+      setTimeout(() => setSnippetCopied(false), 2500);
+    } catch {
+      toast.error("Copy failed — select the text manually");
+    }
+  };
+  useEffect(() => {
+    if (!exportPop?.exportId || exportPop.done || !dJobId) return;
+    const iv = setInterval(async () => {
+      try {
+        const s = await api.getExportStatus(dJobId, exportPop.exportId);
+        setExportPop((p: any) => (p ? { ...p, ...s } : p));
+        if (s.done) {
+          setDriveBusy("");
+          if (s.error) toast.error(`Drive export failed: ${s.error}`);
+          else toast.success("Exported to Google Drive — NovaClip/exports");
+        }
+      } catch (err: any) {
+        setExportPop((p: any) => (p ? { ...p, done: true, error: err.message || "Lost export status (server restarted?)" } : p));
+        setDriveBusy("");
+      }
+    }, 2000);
+    return () => clearInterval(iv);
+  }, [exportPop?.exportId, exportPop?.done, dJobId]);
   const [dCorrections, setDCorrections] = useState<Record<number, string>>({});
   const [dCorrBusy, setDCorrBusy] = useState<Record<number, boolean>>({});
 
@@ -897,46 +978,82 @@ export default function Narrate() {
                   />
                 );
               })()}
-              <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginTop: "1rem" }}>
-                <a href={`${API_BASE}/narrate-direct/jobs/${dJobId}/job-bundle`} title="All evidence + narration segments with manifest and commands for Google Colab" style={{ color: "#a78bfa", fontSize: "0.78rem", fontWeight: 700, textDecoration: "none" }}>Download job bundle (Colab)</a>
-                <label title="Upload tracking_multi.json from Colab — applies to all moments + narration visuals" style={{ color: "#a78bfa", fontSize: "0.78rem", fontWeight: 700, cursor: "pointer" }}>
-                  Import job tracking
-                  <input type="file" accept=".json,application/json" hidden onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    e.target.value = "";
-                    if (!f) return;
-                    f.text().then((txt) => {
-                      try {
-                        const multi = JSON.parse(txt);
-                        const segs = multi.segments || {};
-                        setDPlan((p: any) => {
-                          if (!p) return p;
-                          let narrOrd = 0;
-                          const segments = p.edl.segments.map((x: any) => {
-                            if (x.type === "evidence") {
-                              const t = segs[`evidence-${x.instruction_index + 1}`];
-                              return t?.frames ? { ...x, tracking_rects: t.frames, tracking_pending: false } : x;
-                            }
-                            if (x.type === "narration") {
-                              narrOrd += 1;
-                              const t = segs[`narration-${narrOrd}`];
-                              return t?.frames ? { ...x, tracking_rects: t.frames, tracking_pending: false } : x;
-                            }
-                            return x;
-                          });
-                          return { ...p, edl: { ...p.edl, segments } };
-                        });
-                        toast.success("Job tracking imported — saved with Save edits & render");
-                      } catch (err: any) {
-                        toast.error(err.message || "Invalid tracking JSON");
-                      }
-                    });
-                  }} />
-                </label>
-                <button type="button" onClick={renderDirect} disabled={!!dBusy} className="btn btn-primary" style={{ background: "var(--accent)", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+              {/* P15: Colab tracking section (Drive serverless + classic download/upload preserved) */}
+              <div style={{ marginTop: "1.25rem", background: "#101016", border: "1px solid rgba(167,139,250,0.35)", borderRadius: "10px", padding: "0.9rem 1rem" }}>
+                <div style={{ fontSize: "0.9rem", fontWeight: 800, color: "#fff" }}>Google Colab tracking</div>
+                <div style={{ fontSize: "0.78rem", color: "#aaa", marginTop: "0.3rem", lineHeight: 1.5 }}>
+                  <b style={{ color: "#ddd" }}>Drive way (no data through your connection):</b> 1) Export to Drive → 2) In Colab, paste the snippet below, run the notebook cells → 3) Import tracking from Drive.
+                  <br /><b style={{ color: "#ddd" }}>Classic way:</b> download the job bundle, run it in Colab, upload the JSON back. Both end at “Save edits &amp; render”.
+                </div>
+                <div style={{ marginTop: "0.6rem" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.3rem" }}>
+                    <span style={{ fontSize: "0.72rem", fontWeight: 700, color: "#a78bfa" }}>PASTE THIS IN GOOGLE COLAB (static — same every time)</span>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={copySnippet} disabled={!!driveBusy}>{snippetCopied ? "Copied ✓" : "Copy snippet"}</button>
+                  </div>
+                  <pre style={{ margin: 0, background: "#0b0b10", border: "1px solid rgba(255,255,255,0.1)", borderRadius: "8px", padding: "0.6rem 0.75rem", fontSize: "0.72rem", color: "#c4b5fd", overflowX: "auto", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>{COLAB_SNIPPET}</pre>
+                </div>
+                <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", marginTop: "0.9rem" }}>
+                  <button type="button" className="btn btn-primary" onClick={startDriveExport} disabled={!!driveBusy} style={{ background: "var(--accent)", color: "#000", fontWeight: 800, minHeight: "42px", padding: "0.65rem 1.1rem", display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                    {driveBusy === "export" ? <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> : null}
+                    {driveBusy === "export" ? "Exporting…" : "Export to Google Drive"}
+                  </button>
+                  <button type="button" className="btn btn-secondary" onClick={importFromDrive} disabled={!!driveBusy} style={{ minHeight: "42px", padding: "0.65rem 1.1rem", display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                    {driveBusy === "import" ? <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> : null}
+                    {driveBusy === "import" ? "Importing…" : "Import tracking from Drive"}
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", marginTop: "0.6rem", alignItems: "center" }}>
+                  <a href={`${API_BASE}/narrate-direct/jobs/${dJobId}/job-bundle`} title="All evidence + narration segments with manifest and commands for Google Colab" className="btn btn-ghost btn-sm" style={{ color: "#a78bfa", fontWeight: 700, minHeight: "38px", display: "inline-flex", alignItems: "center", padding: "0.5rem 0.9rem", textDecoration: "none" }}>Download job bundle (Colab)</a>
+                  <label title="Upload tracking_multi.json from Colab — applies to all moments + narration visuals" className="btn btn-ghost btn-sm" style={{ color: "#a78bfa", fontWeight: 700, cursor: "pointer", minHeight: "38px", display: "inline-flex", alignItems: "center", padding: "0.5rem 0.9rem" }}>
+                    Import job tracking (upload file)
+                    <input type="file" accept=".json,application/json" hidden onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      f.text().then((txt) => {
+                        try {
+                          const multi = JSON.parse(txt);
+                          if (!multi.segments) throw new Error("Tracking JSON has no segments");
+                          applyMultiTracking(multi);
+                          toast.success("Job tracking imported — saved with Save edits & render");
+                        } catch (err: any) {
+                          toast.error(err.message || "Invalid tracking JSON");
+                        }
+                      });
+                    }} />
+                  </label>
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginTop: "1.25rem", paddingTop: "1rem", borderTop: "1px solid rgba(255,255,255,0.1)" }}>
+                <button type="button" onClick={renderDirect} disabled={!!dBusy} className="btn btn-primary" style={{ background: "var(--accent)", color: "#000", fontWeight: 800, minHeight: "44px", padding: "0.7rem 1.25rem", display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
                   <Mic size={16} /> {dBusy || "Save edits & render Direct video"}
                 </button>
               </div>
+              {exportPop && (
+                <div style={{ position: "fixed", inset: 0, zIndex: 10000, background: "rgba(0,0,0,0.85)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", padding: "1.25rem" }}>
+                  <div style={{ width: "min(460px, 100%)", background: "#121218", border: "1px solid rgba(255,255,255,0.14)", borderRadius: "16px", padding: "1.2rem 1.25rem" }}>
+                    <div style={{ fontWeight: 800, fontSize: "1rem", marginBottom: "0.25rem", display: "flex", alignItems: "center", gap: "0.6rem" }}>
+                      {!exportPop.done && <span className="spinner" style={{ width: 18, height: 18 }} />}
+                      Exporting to Google Drive
+                    </div>
+                    <div style={{ fontSize: "0.8rem", color: "#aaa", marginBottom: "0.8rem" }}>
+                      {exportPop.error ? <span style={{ color: "#f87171" }}>Failed: {exportPop.error}</span>
+                        : exportPop.done ? "Done — bundle is in Drive under NovaClip/exports. Now run the Colab snippet, then click “Import tracking from Drive”."
+                        : exportPop.stage === "generating" ? "Preparing bundle on the server (first time can take a few minutes)…"
+                        : "Uploading bundle to your Google Drive… keep this tab open is not required — you can check back shortly."}
+                    </div>
+                    <div style={{ height: "10px", borderRadius: "999px", background: "#26262e", overflow: "hidden", marginBottom: "0.5rem" }}>
+                      <div style={{ height: "100%", width: `${Math.min(100, exportPop.pct || 0)}%`, background: exportPop.error ? "#ef4444" : "var(--accent)", transition: "width 0.6s ease" }} />
+                    </div>
+                    <div style={{ fontSize: "0.78rem", color: "#888", marginBottom: "0.9rem" }}>{exportPop.pct || 0}% · {exportPop.stage}</div>
+                    {exportPop.link && <div style={{ marginBottom: "0.9rem" }}><a href={exportPop.link} target="_blank" rel="noreferrer" style={{ color: "#a78bfa", fontWeight: 700, fontSize: "0.82rem" }}>Open Drive folder</a></div>}
+                    <div style={{ display: "flex", gap: "0.5rem", justifyContent: "flex-end" }}>
+                      {!exportPop.done && <button type="button" className="btn btn-ghost btn-sm" onClick={async () => { await api.cancelExport(dJobId, exportPop.exportId); setExportPop((p: any) => (p ? { ...p, done: true, stage: "cancelling", error: "Cancelling…" } : p)); }}>Cancel export</button>}
+                      {exportPop.done && <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setExportPop(null); setDriveBusy(""); }}>Close</button>}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
