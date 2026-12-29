@@ -407,7 +407,7 @@ pub async fn import_tracking(
         let mut style = get_caption_style(&task.caption_template, &task.font_family, task.font_size, &task.font_color);
         let h = task.highlight_color.trim_start_matches('#');
         if h.len() == 6 {
-            style.highlight_color = format!("&H00{}{}{}&", &h[4..6], &h[2..4]);
+            style.highlight_color = format!("&H00{}{}{}&", &h[4..6], &h[0..2], &h[2..4]);
         }
         style.word_pop = task.caption_animation == "word_pop";
         if task.caption_pos_y >= 0.0 { style.position_y_frac = task.caption_pos_y; }
@@ -418,9 +418,10 @@ pub async fn import_tracking(
             .and_then(|j| serde_json::from_str(j).ok())
             .unwrap_or_default();
         if !words.is_empty() {
+            let refs: Vec<&DeepgramWord> = words.iter().collect();
             let (w, ht) = output_dimensions(&task.aspect_ratio);
             let raw_stem = out_name.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            match burn_captions(&out_name, &output_dir, &words, 0.0, &style, clip.hook_title.as_deref(), clip.duration, w, ht, &raw_stem).await {
+            match burn_captions(&out_name, &output_dir, &refs, 0.0, &style, clip.hook_title.as_deref(), clip.duration, w, ht, &raw_stem).await {
                 Ok(p) => {
                     new_clean = Some(out_name.clone());
                     final_path = p;
