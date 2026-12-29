@@ -793,6 +793,26 @@ async fn export_drive_start(
             let client = reqwest::Client::new();
             let folder = drive_job_folder(&client, &token, &job_id).await?;
             set_export(&cancel_map_id, |s| s.folder = Some(folder.clone()));
+            // De-dupe: re-exporting creates "bundle (1).zip" in Drive UI — remove prior copies first.
+            {
+                let q = format!("'{}' in parents and trashed=false", folder);
+                let resp = client.get("https://www.googleapis.com/drive/v3/files")
+                    .bearer_auth(&token)
+                    .query(&[("q", &q), ("fields", &"files(id,name)".to_string()), ("pageSize", &"100".to_string())])
+                    .send().await.map_err(|e| e.to_string())?;
+                let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+                if let Some(arr) = v["files"].as_array() {
+                    for f in arr {
+                        let n = f["name"].as_str().unwrap_or("");
+                        if n == "bundle.zip" || n == "manifest-drive.json" {
+                            if let Some(fid) = f["id"].as_str() {
+                                let _ = client.delete(format!("https://www.googleapis.com/drive/v3/files/{}", fid))
+                                    .bearer_auth(&token).send().await;
+                            }
+                        }
+                    }
+                }
+            }
             // Stage 2: resumable chunked upload of bundle.zip.
             let total = bytes.len() as u64;
             let init = client.post("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")

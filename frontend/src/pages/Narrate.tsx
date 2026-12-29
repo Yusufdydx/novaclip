@@ -85,13 +85,33 @@ export default function Narrate() {
   const [driveBusy, setDriveBusy] = useState<"" | "export" | "import">("");
   const [exportPop, setExportPop] = useState<any>(null); // {exportId, stage, pct, done, error, link}
   const [snippetCopied, setSnippetCopied] = useState(false);
-  const COLAB_SNIPPET = `# NovaClip via Google Drive — paste into a NEW Colab cell and Run All
+  const COLAB_SNIPPET = `# NovaClip via Google Drive — paste into a NEW Colab cell and Run.
+# (This replaces notebook cell 2: mount + find newest job + unzip.)
 from google.colab import drive
 drive.mount('/content/drive')
-# then open tools/colab_reframe.ipynb cells 2-4:
-# cell 2 picks the newest bundle in MyDrive/NovaClip/exports/<job-id>/ and unzips it
-# cell 4 saves tracking_multi.json back into that same Drive folder
-# back in NovaClip: click "Import tracking from Drive"`;
+
+import os, glob, zipfile, json, shutil
+base = "/content/drive/MyDrive/NovaClip/exports"
+folders = [d for d in glob.glob(base + "/*") if os.path.isdir(d)]
+if not folders:
+    raise SystemExit("No exported job found in " + base + " — click 'Export to Google Drive' in NovaClip first.")
+JOB_FOLDER = max(folders, key=os.path.getmtime)
+zips = sorted(glob.glob(os.path.join(JOB_FOLDER, "bundle*.zip")), key=os.path.getmtime)
+if not zips:
+    raise SystemExit("No bundle.zip inside " + JOB_FOLDER)
+os.makedirs("/content/bundle", exist_ok=True)
+with zipfile.ZipFile(zips[-1]) as z:
+    z.extractall("/content/bundle")
+manifest = {"preset": "talking_head", "layout": "single", "frame_skip": 1, "speaker_aware": False, "label": "clip"}
+for mp in glob.glob("/content/bundle/**/manifest.json", recursive=True):
+    manifest.update(json.load(open(mp)))
+    break
+mp4s = glob.glob("/content/bundle/**/*.mp4", recursive=True)
+segment = max(mp4s, key=os.path.getsize) if mp4s else None
+print("Job folder:", JOB_FOLDER)
+print("Bundle:", zips[-1], "| segments:", len(mp4s))
+# NEXT: run notebook cell 3 (tracking), then cell 4 (saves tracking_multi.json
+# back into JOB_FOLDER in Drive). Then in NovaClip: "Import tracking from Drive".`;
   const applyMultiTracking = (multi: any) => {
     const segs = multi.segments || {};
     setDPlan((p: any) => {
