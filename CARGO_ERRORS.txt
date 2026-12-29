@@ -1,41 +1,11 @@
 error[E0308]: mismatched types
-   --> crates/api/src/routes/narrate_direct.rs:746:40
-    |
-746 |         .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "5".to_string())])
-    |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `&String`, found `String`
-    |
-help: consider borrowing here
-    |
-746 |         .query(&[("q", &q), ("fields", &"files(id,name)".to_string()), ("pageSize", "5".to_string())])
+    --> crates/api/src/routes/design.rs:1475:15
+     |
+1475 |           .json(json!({
+     |  __________----_^
+     | |          |
+     | |          arguments to this method are incorrect
+1476 | |             "ref": "main",
+1477 | |             "inputs": {"job_id": id, "api_base": api_base, "ref": "diet"},
 --
-error[E0308]: mismatched types
-   --> crates/api/src/routes/narrate_direct.rs:746:84
-    |
-746 |         .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "5".to_string())])
-    |                                                                                    ^^^^^^^^^^^^^^^ expected `&String`, found `String`
-    |
-help: consider borrowing here
-    |
-746 |         .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", &"5".to_string())])
---
-error[E0308]: mismatched types
-   --> crates/api/src/routes/narrate_direct.rs:887:40
-    |
-887 |         .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "50".to_string())])
-    |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `&String`, found `String`
-    |
-help: consider borrowing here
-    |
-887 |         .query(&[("q", &q), ("fields", &"files(id,name)".to_string()), ("pageSize", "50".to_string())])
---
-error[E0308]: mismatched types
-   --> crates/api/src/routes/narrate_direct.rs:887:84
-    |
-887 |         .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", "50".to_string())])
-    |                                                                                    ^^^^^^^^^^^^^^^^ expected `&String`, found `String`
-    |
-help: consider borrowing here
-    |
-887 |         .query(&[("q", &q), ("fields", "files(id,name)".to_string()), ("pageSize", &"50".to_string())])
---
-error: could not compile `novaclip-api` (bin "novaclip-api") due to 4 previous errors; 3 warnings emitted
+error: could not compile `novaclip-api` (bin "novaclip-api") due to 1 previous error; 5 warnings emitted
