@@ -725,7 +725,7 @@ export default function Narrate() {
                 <option value="best">Best available (largest)</option>
               </select>
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Aspect</label>
-              <select value={dAspect} onChange={(e) => setDAspect(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
+              <select value={dAspect} onChange={(e) => { const v = e.target.value; if (v !== "9:16" && (dLayout === "split_tb" || dLayout === "auto_tb")) { setDLayout("single"); toast.error("Stacked is only available for 9:16 output"); } setDAspect(v); }} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
                 <option value="9:16">9:16</option><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="4:3">4:3</option>
               </select>
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Crop</label>
@@ -733,8 +733,8 @@ export default function Narrate() {
                 <option value="colab">AI Tracking (Colab)</option><option value="ai">AI Screenshot</option><option value="auto">Auto (rotate L/C/R)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option>
               </select>
               <label style={{ fontSize: "0.78rem", color: "#aaa", fontWeight: 700 }}>Layout</label>
-              <select value={dLayout} onChange={(e) => setDLayout(e.target.value)} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem" }}>
-                <option value="single">Single</option><option value="split_tb">Stacked Top/Bottom</option><option value="auto_tb">Auto Stacked</option><option value="split">Split Screen</option><option value="auto">Auto</option>
+              <select value={dLayout} onChange={(e) => { const v = e.target.value; if ((v === "split_tb" || v === "auto_tb") && dAspect !== "9:16") { toast.error("Stacked is only available for 9:16 output"); return; } setDLayout(v); }} style={{ background: "#131318", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "8px", padding: "0.35rem 0.5rem", fontSize: "0.82rem", opacity: dAspect !== "9:16" ? 0.75 : 1 }}>
+                <option value="single">Single</option><option value="split_tb">Stacked Top/Bottom{dAspect !== "9:16" ? " (9:16 only)" : ""}</option><option value="auto_tb">Auto Stacked{dAspect !== "9:16" ? " (9:16 only)" : ""}</option><option value="split">Split Screen</option><option value="auto">Auto</option>
               </select>
               <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", fontSize: "0.78rem", color: "#aaa", fontWeight: 700, cursor: "pointer" }}>
                 <input type="checkbox" checked={dSubtitles} onChange={(e) => setDSubtitles(e.target.checked)} style={{ accentColor: "var(--accent)" }} /> Burn subtitles (yours + source, merged)

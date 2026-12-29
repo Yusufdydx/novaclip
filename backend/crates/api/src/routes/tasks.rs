@@ -1091,7 +1091,7 @@ async fn task_source_info(
     .fetch_optional(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-    let (source_url, source_type, status) = row
+    let (source_url, source_type, _status) = row
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Task not found"}))))?;
     let temp_dir = PathBuf::from(&state.config.temp_dir);
     let dsp = if source_type == "narrate-direct" {

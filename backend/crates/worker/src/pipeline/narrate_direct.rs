@@ -1220,7 +1220,7 @@ instruction_index: None,
             match best {
                 Some((ss, es, conf, matched)) => {
                     let matched = if matched_is_exact(&source_sentences, ss, es, &matched) { matched } else { source_sentences[ss..=es].iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ") };
-                    let (mut st, mut en, hard) = resolve_boundaries(&source_words_vec, &source_sentences, ss, es);
+                    let (st, en, hard) = resolve_boundaries(&source_words_vec, &source_sentences, ss, es);
                     let mut flags: Vec<String> = Vec::new();
                     if hard { flags.push("HARD_CUT_AT_20S".to_string()); }
                     if best_was_suggested { flags.push("AI_SUGGESTED_CANDIDATE".to_string()); }

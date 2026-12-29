@@ -71,7 +71,7 @@ export default function Home() {
   const [mode, setMode] = useState<"fast" | "quality">("fast");
   const [autoVerticalReframe, setAutoVerticalReframe] = useState(false);
   const [reframePreset, setReframePreset] = useState("talking_head");
-  const [reframeLayout, setReframeLayout] = useState<"single" | "split" | "auto">("single");
+  const [reframeLayout, setReframeLayout] = useState<"single" | "split" | "auto" | "split_tb" | "auto_tb">("single");
   const [speakerActiveSwitch, setSpeakerActiveSwitch] = useState(false);
   const [splitDivider, setSplitDivider] = useState(false);
   const [originalityBoost, setOriginalityBoost] = useState("none");
@@ -656,8 +656,7 @@ export default function Home() {
                       <div>
                         <button
                           type="button"
-                          disabled={aspectRatio !== "9:16"}
-                          onClick={() => aspectRatio === "9:16" && setAutoVerticalReframe(!autoVerticalReframe)}
+                          onClick={() => { if (aspectRatio !== "9:16" && !autoVerticalReframe) toast.error("AI Vertical Reframe is only available for 9:16 output"); setAutoVerticalReframe(!autoVerticalReframe); }}
                           style={{
                             width: "100%",
                             padding: "0.6rem 0.75rem",
@@ -665,7 +664,7 @@ export default function Home() {
                             border: `1px solid ${aspectRatio !== "9:16" ? "rgba(255,255,255,0.05)" : autoVerticalReframe ? "var(--accent)" : "rgba(255,255,255,0.12)"}`,
                             background: aspectRatio !== "9:16" ? "rgba(255,255,255,0.02)" : autoVerticalReframe ? "rgba(255, 224, 0, 0.15)" : "#08080a",
                             color: aspectRatio !== "9:16" ? "#555" : autoVerticalReframe ? "var(--accent)" : "#aaa",
-                            cursor: aspectRatio === "9:16" ? "pointer" : "not-allowed",
+                            cursor: "pointer",
                             fontSize: "0.82rem",
                             fontWeight: 800,
                             display: "flex",
@@ -696,7 +695,7 @@ export default function Home() {
                         </span>
 
                         {/* Camera Mode & Active Speaker Controls */}
-                        {autoVerticalReframe && aspectRatio === "9:16" && (
+                        {autoVerticalReframe && (
                           <div style={{ marginTop: "0.85rem", padding: "0.75rem", borderRadius: "10px", background: "#0d0d11", border: "1px solid rgba(255,255,255,0.08)" }}>
                             <span style={{ display: "block", fontSize: "0.72rem", color: "#aaa", marginBottom: "0.45rem", fontWeight: 700, textAlign: "center" }}>Camera Mode</span>
                             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr 1fr", gap: "0.35rem" }}>
@@ -710,14 +709,15 @@ export default function Home() {
                                 <button
                                   key={m.id}
                                   type="button"
-                                  onClick={() => setReframeLayout(m.id)}
+                                  onClick={() => { if ((m.id === "split_tb" || m.id === "auto_tb") && aspectRatio !== "9:16") { toast.error("Stacked is only available for 9:16 output"); return; } setReframeLayout(m.id); }}
                                   style={{
                                     padding: "0.45rem 0.3rem",
                                     borderRadius: "8px",
                                     border: `1px solid ${reframeLayout === m.id ? "var(--accent)" : "rgba(255,255,255,0.1)"}`,
-                                    background: reframeLayout === m.id ? "rgba(255, 224, 0, 0.12)" : "#131318",
+                                    background: reframeLayout === m.id ? "rgba(255, 224, 0, 0.12)" : "#0d0d11",
                                     color: reframeLayout === m.id ? "var(--accent)" : "#aaa",
-                                    cursor: "pointer",
+                                    cursor: (m.id === "split_tb" || m.id === "auto_tb") && aspectRatio !== "9:16" ? "not-allowed" : "pointer",
+                                    opacity: (m.id === "split_tb" || m.id === "auto_tb") && aspectRatio !== "9:16" ? 0.4 : 1,
                                     fontSize: "0.7rem",
                                     fontWeight: 700,
                                     transition: "all 0.15s",
