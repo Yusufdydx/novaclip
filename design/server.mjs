@@ -32,15 +32,37 @@ function withLock(fn) {
   return run;
 }
 
+// Docker's default /dev/shm is 64MB; Chromium can die under load with it.
+// Point Chromium at /tmp instead for both stills and video renders.
+const CHROMIUM_OPTS = {flags: {'disable-dev-shm-usage': true}};
+
 // --- Bundle cache (bundle once) ---
 let bundlePromise = null;
+async function cleanupStaleBundles(keepServeUrl) {
+  // Each bundle() copies PUBLIC_DIR (incl. staged inputs, ~150MB+) into a
+  // fresh /tmp/remotion-webpack-bundle-* dir and nothing ever removes the
+  // old ones. Under the render lock no render is using a stale bundle when
+  // a new one has just been built, so delete all but the current.
+  try {
+    let keepPath = null;
+    try { keepPath = new URL(keepServeUrl).pathname; } catch { keepPath = String(keepServeUrl || ''); }
+    for (const name of await fs.readdir('/tmp')) {
+      if (!name.startsWith('remotion-webpack-bundle-')) continue;
+      const p = path.join('/tmp', name);
+      if (keepPath && (p === keepPath || keepPath.startsWith(p + '/'))) continue;
+      await fs.rm(p, {recursive: true, force: true}).catch(() => {});
+    }
+  } catch {}
+}
 async function getBundle() {
   if (!bundlePromise) {
     bundlePromise = (async () => {
       const {bundle} = await import('@remotion/bundler');
       // Remotion 4.0.552: object form. Legacy positional form is
       // bundle(entry, onProgress, options) — passing options as arg 2 fails.
-      return bundle({entryPoint: ENTRY, publicDir: PUBLIC_DIR, onProgress: () => {}});
+      const url = await bundle({entryPoint: ENTRY, publicDir: PUBLIC_DIR, onProgress: () => {}});
+      await cleanupStaleBundles(url);
+      return url;
     })();
     bundlePromise.catch(() => { bundlePromise = null; });
   }
@@ -147,6 +169,7 @@ async function renderStillJob({jobId, timeSec, props, sourceFileRel}) {
     output,
     frame,
     inputProps,
+    chromiumOptions: CHROMIUM_OPTS,
     ...licenseOpts(),
   });
   return {path: output, file};
@@ -172,7 +195,7 @@ async function renderVideoJob({renderId, jobId, props, sourceFileRel}) {
     entry.output = output;
     entry.stage = 'rendering';
     const {renderMedia} = await import('@remotion/renderer');
-    await renderMedia({
+    const doRender = () => renderMedia({
       composition: {...comp, width, height, durationInFrames},
       serveUrl,
       codec: 'h264',
@@ -180,11 +203,28 @@ async function renderVideoJob({renderId, jobId, props, sourceFileRel}) {
       // OOM-kills the ffmpeg pipe (SIGKILL at frame 49). Serialize frames;
       // slower, but survives. Override with DESIGN_CONCURRENCY if desired.
       concurrency: Math.max(1, Number(process.env.DESIGN_CONCURRENCY || 1) || 1),
+      // Single-threaded source extraction: parallel extractors race/OOM on
+      // this box (transient "No frame found at position ..." failures).
+      offthreadVideoThreads: 1,
+      // A single frame (extract + screenshot + encode) can take far longer
+      // than Remotion's default timeout on a loaded 2GB box.
+      timeoutInMilliseconds: 240000,
+      chromiumOptions: CHROMIUM_OPTS,
       outputLocation: output,
       inputProps,
       onProgress: ({progress}) => { entry.pct = progress; },
       ...licenseOpts(),
     });
+    try {
+      await doRender();
+    } catch (e) {
+      // Transient compositor frame-extraction failures are retryable; a
+      // straight second attempt succeeded in smoke tests. Anything else
+      // (codec/validation/OOM) fails immediately as before.
+      if (!/No frame found|extract_frame|Compositor error/.test(String(e?.message || e))) throw e;
+      entry.stage = 'rendering';
+      await doRender();
+    }
     entry.pct = 1;
     entry.stage = 'done';
     entry.done = true;

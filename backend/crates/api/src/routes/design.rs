@@ -246,7 +246,10 @@ async fn list_jobs(State(state): State<AppState>) -> Result<Json<Value>, ApiErr>
 async fn poll_render(state: &AppState, id: &str, render_id: &str) -> Option<Value> {
     let url = format!("{}/render/{}", state.config.design_api_url.trim_end_matches('/'), render_id);
     let resp = reqwest::Client::new().get(&url)
-        .timeout(std::time::Duration::from_secs(30))
+        // The design server can be unresponsive >30s while bundling on
+        // this box; a timed-out poll is non-fatal (job stays "rendering"
+        // and the next poll retries), but 60s keeps progress flowing.
+        .timeout(std::time::Duration::from_secs(60))
         .send().await.ok()?;
     let text = resp.text().await.ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
