@@ -441,7 +441,7 @@ export default function History() {
                   <div style={rowStyle(srcGone || srcShared)}>
                     <span>Source video</span>
                     <b>
-                      {!delStorage ? <span style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}><span className="spinner" style={{ width: 12, height: 12, borderWidth: 2 }} />Checking…</b>
+                      {!delStorage ? <span style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}><span className="spinner" style={{ width: 12, height: 12, borderWidth: 2 }} />Checking…</span></b>
                         : srcGone ? "Already deleted"
                         : srcShared ? `${fmtBytes(delStorage.source_size_bytes)} — shared with ${delStorage.source_shared_count} other task(s)`
                         : fmtBytes(delStorage.source_size_bytes)}
