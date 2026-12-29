@@ -443,6 +443,8 @@ async fn segment_bundle(
     .fetch_one(&state.db)
     .await
     .unwrap_or_else(|_| ("talking_head".into(), "single".into(), 1, "9:16".into()));
+    let preset = if preset.trim().is_empty() { "talking_head".to_string() } else { preset };
+    let layout = if layout.trim().is_empty() { "single".to_string() } else { layout };
     let label = format!("direct-moment-{}", seg_idx + 1);
     let manifest = json!({
         "kind": "novaclip_colab_bundle",
@@ -492,6 +494,8 @@ async fn job_bundle(
     .fetch_one(&state.db)
     .await
     .unwrap_or_else(|_| ("talking_head".into(), "single".into(), 1, "9:16".into()));
+    let preset = if preset.trim().is_empty() { "talking_head".to_string() } else { preset };
+    let layout = if layout.trim().is_empty() { "single".to_string() } else { layout };
 
     let extract = |cache: &std::path::Path, ss: f64, se: f64| {
         let source_path = source_path.clone();
