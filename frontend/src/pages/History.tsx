@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeft, ExternalLink, Trash2, Search, Play, X, Video, Film, Wand2, RefreshCw, Download, Link2 } from "lucide-react";
 import { toast } from "sonner";
@@ -47,6 +47,16 @@ export default function History() {
   const [filter, setFilter] = useState<"all" | "studio" | "novaedit" | "repurpose" | "narrate" | "clipper">("all");
   const [selectedTask, setSelectedTask] = useState<{ id: string; title: string; sourceType: string; clips: Clip[]; status?: string; progress?: number; progressMessage?: string; errorMessage?: string } | null>(null);
   const [retryingId, setRetryingId] = useState("");
+  const [delTarget, setDelTarget] = useState<TaskSummary | null>(null);
+  const [delStorage, setDelStorage] = useState<any>(null);
+  const [delBusy, setDelBusy] = useState<"" | "output" | "full">("");
+  const fmtBytes = (n?: number) => {
+    if (!n) return "0 B";
+    const u = ["B", "KB", "MB", "GB"];
+    let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+  };
   const [directErrors, setDirectErrors] = useState<Record<string, string>>({});
 
   const isDirect = (t: { source_type?: string; sourceType?: string; source_url?: string }) =>
@@ -114,12 +124,36 @@ export default function History() {
     return () => clearInterval(iv);
   }, []);
 
-  const deleteTask = async (id: string, e: React.MouseEvent) => {
+  const openDelete = async (task: TaskSummary, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!confirm("Delete task and all its clips?")) return;
-    await api.deleteTask(id);
-    setTasks(t => t.filter(x => x.id !== id));
-    toast.success("Task deleted");
+    if (delBusy) return;
+    setDelTarget(task);
+    setDelStorage(null);
+    try {
+      setDelStorage(await api.getTaskStorage(task.id));
+    } catch {
+      setDelStorage({ source_exists: false, source_size_bytes: 0, source_shared_count: 0, output_size_bytes: 0 });
+    }
+  };
+
+  const deleteTask = async (mode: "output" | "full") => {
+    const task = delTarget;
+    if (!task || delBusy) return;
+    setDelBusy(mode);
+    try {
+      const r = await api.deleteTask(task.id, mode);
+      if (mode === "full") {
+        setTasks(t => t.filter(x => x.id !== task.id));
+      } else {
+        setTasks(t => t.map(x => (x.id === task.id ? { ...x, progress_message: "Output deleted — source retained" } : x)));
+      }
+      toast.success(`${r.message || "Deleted"}${r.freed_bytes ? ` (freed ${fmtBytes(r.freed_bytes)})` : ""}`);
+      setDelTarget(null);
+    } catch (err: any) {
+      toast.error(err.message || "Delete failed");
+    } finally {
+      setDelBusy("");
+    }
   };
 
   const openPreview = async (taskId: string, title: string, sourceType: string) => {
@@ -371,11 +405,12 @@ export default function History() {
                   )}
                   <button
                     className="btn btn-ghost btn-icon btn-sm"
-                    onClick={(e) => deleteTask(task.id, e)}
-                    style={{ color: "#ef4444" }}
-                    title="Delete task"
+                    onClick={(e) => openDelete(task, e)}
+                    disabled={!!delBusy}
+                    style={{ color: "#ef4444", opacity: delBusy && delTarget?.id === task.id ? 0.5 : 1 }}
+                    title="Delete task / output / source"
                   >
-                    <Trash2 size={14} />
+                    {delBusy && delTarget?.id === task.id ? <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> : <Trash2 size={14} />}
                   </button>
                 </div>
               </div>
@@ -384,6 +419,54 @@ export default function History() {
           })}
         </div>
       </div>
+
+      {/* Delete dialog: output-only vs everything, source row fades when gone/shared */}
+      <AnimatePresence>
+        {delTarget && (() => {
+          const isRunning = delTarget.status === "processing" || delTarget.status === "queued";
+          const srcGone = !!delStorage && !delStorage.source_exists;
+          const srcShared = (delStorage?.source_shared_count || 0) > 0;
+          const fullDisabled = isRunning || !delStorage || srcShared;
+          const rowStyle = (faded: boolean): CSSProperties => ({ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem", padding: "0.55rem 0.7rem", borderRadius: "8px", background: "#131318", border: "1px solid rgba(255,255,255,0.08)", opacity: faded ? 0.4 : 1 });
+          return (
+            <div style={{ position: "fixed", inset: 0, zIndex: 10000, background: "rgba(0,0,0,0.85)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", padding: "1.25rem" }} onClick={() => !delBusy && setDelTarget(null)}>
+              <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} onClick={(e) => e.stopPropagation()} style={{ width: "min(480px, 100%)", background: "#121218", border: "1px solid rgba(255,255,255,0.14)", borderRadius: "16px", padding: "1.2rem 1.25rem" }}>
+                <div style={{ fontWeight: 800, fontSize: "1.02rem", marginBottom: "0.25rem" }}>Delete task</div>
+                <div style={{ fontSize: "0.8rem", color: "#aaa", marginBottom: "0.8rem", wordBreak: "break-all" }}>{delTarget.source_title || delTarget.source_url}</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem", fontSize: "0.8rem", marginBottom: "0.9rem" }}>
+                  <div style={rowStyle(false)}>
+                    <span>Output (clips)</span>
+                    <b>{delStorage ? fmtBytes(delStorage.output_size_bytes) : "…"}</b>
+                  </div>
+                  <div style={rowStyle(srcGone || srcShared)}>
+                    <span>Source video</span>
+                    <b>
+                      {!delStorage ? <span style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}><span className="spinner" style={{ width: 12, height: 12, borderWidth: 2 }} />Checking…</b>
+                        : srcGone ? "Already deleted"
+                        : srcShared ? `${fmtBytes(delStorage.source_size_bytes)} — shared with ${delStorage.source_shared_count} other task(s)`
+                        : fmtBytes(delStorage.source_size_bytes)}
+                    </b>
+                  </div>
+                </div>
+                {isRunning && <div style={{ fontSize: "0.78rem", color: "#f87171", marginBottom: "0.7rem" }}>This task is still processing — cancel it first, then delete.</div>}
+                {srcShared && !isRunning && <div style={{ fontSize: "0.78rem", color: "#fbbf24", marginBottom: "0.7rem" }}>Full delete is blocked while the source is shared — delete the other task(s) first, or use Output only.</div>}
+                <div style={{ display: "flex", gap: "0.5rem", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={!!delBusy} onClick={() => setDelTarget(null)}>Cancel</button>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={!!delBusy || isRunning || !delStorage} onClick={() => deleteTask("output")} style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
+                    {delBusy === "output" && <span className="spinner" style={{ width: 13, height: 13, borderWidth: 2 }} />}
+                    {delBusy === "output" ? "Deleting…" : "Delete output only"}
+                  </button>
+                  <button type="button" className="btn btn-sm" disabled={!!delBusy || fullDisabled} onClick={() => deleteTask("full")} style={{ background: "#ef4444", color: "#fff", display: "inline-flex", alignItems: "center", gap: "0.4rem", opacity: fullDisabled ? 0.4 : 1 }}>
+                    {delBusy === "full" && <span className="spinner" style={{ width: 13, height: 13, borderWidth: 2 }} />}
+                    {delBusy === "full" ? "Deleting…" : srcGone ? "Delete task + output" : "Delete everything"}
+                  </button>
+                </div>
+                <div style={{ fontSize: "0.72rem", color: "#888", marginTop: "0.65rem" }}>Output only keeps this History row and the source (Custom crop / re-render still work). Everything also removes the task row{srcGone ? " (source already gone)" : srcShared ? " (source kept until unshared)" : " and the source video"}.</div>
+              </motion.div>
+            </div>
+          );
+        })()}
+      </AnimatePresence>
 
       {/* Instant Video Clip Preview Modal (Serivia Inspired) */}
       <AnimatePresence>

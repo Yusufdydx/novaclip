@@ -35,9 +35,17 @@ export const api = {
     return r.json();
   },
 
-  async deleteTask(id: string) {
-    const r = await fetch(`${API_BASE}/tasks/${id}`, { method: "DELETE" });
-    return r.ok;
+  async getTaskStorage(id: string) {
+    const r = await fetch(`${API_BASE}/tasks/${id}/storage`);
+    if (!r.ok) throw new Error("Failed to load storage info");
+    return r.json();
+  },
+
+  async deleteTask(id: string, mode: "output" | "full" = "full") {
+    const r = await fetch(`${API_BASE}/tasks/${id}?mode=${mode}`, { method: "DELETE" });
+    const d = await r.json().catch(() => ({} as any));
+    if (!r.ok) throw new Error((d as any).error || "Delete failed");
+    return d;
   },
 
   async cancelTask(id: string) {

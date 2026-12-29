@@ -26,6 +26,7 @@ pub fn tasks_router() -> Router<AppState> {
         .route("/studio/generate_script", post(generate_studio_script))
         .route("/studio/analyze_product", post(analyze_product))
         .route("/tasks/{id}", get(get_task).delete(delete_task).patch(update_task))
+        .route("/tasks/{id}/storage", get(task_storage))
         .route("/tasks/{id}/progress", get(task_progress_sse))
         .route("/tasks/{id}/download-all", get(download_all_clips))
         .route("/tasks/{id}/cancel", post(cancel_task))
@@ -926,48 +927,321 @@ fn build_campaign_pdf(pages: &[PdfPage], logo: &Option<(Vec<u8>, u32, u32)>) -> 
     pdf
 }
 
-async fn delete_task(
+// --- P9 storage-aware deletion -------------------------------------------
+// Sources live in the shared temp dir and can back MORE than one task
+// (same YouTube id / same upload reused). Deleting a task must therefore
+// never blindly unlink a source another task still references.
+
+struct ResolvedSource {
+    main: Option<PathBuf>,
+    audio: Option<PathBuf>,
+}
+
+fn norm_path(p: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn resolve_source_files(
+    temp_dir: &std::path::Path,
+    source_url: &str,
+    source_type: &str,
+    direct_source_path: Option<&str>,
+) -> ResolvedSource {
+    if source_url.starts_with("upload://") || source_type == "upload" {
+        let name = std::path::Path::new(source_url.strip_prefix("upload://").unwrap_or(source_url))
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if name.is_empty() {
+            return ResolvedSource { main: None, audio: None };
+        }
+        let stem = std::path::Path::new(&name).file_stem().unwrap_or_default().to_string_lossy().to_string();
+        return ResolvedSource {
+            main: Some(temp_dir.join("uploads").join(&name)),
+            audio: Some(temp_dir.join(format!("{}_audio.mp3", stem))),
+        };
+    }
+    if let Some(vid) = extract_video_id_pub(source_url) {
+        let main = temp_dir.join(format!("{}.mp4", vid));
+        if main.exists() {
+            return ResolvedSource {
+                audio: Some(temp_dir.join(format!("{}_audio.mp3", vid))),
+                main: Some(main),
+            };
+        }
+        if let Some(dp) = direct_source_path.filter(|s| !s.is_empty()) {
+            return ResolvedSource { main: Some(PathBuf::from(dp)), audio: Some(temp_dir.join(format!("{}_audio.mp3", vid))) };
+        }
+        return ResolvedSource { main: Some(main), audio: Some(temp_dir.join(format!("{}_audio.mp3", vid))) };
+    }
+    match direct_source_path.filter(|s| !s.is_empty()) {
+        Some(dp) => ResolvedSource { main: Some(PathBuf::from(dp)), audio: None },
+        None => ResolvedSource { main: None, audio: None },
+    }
+}
+
+async fn direct_source_path(db: &novaclip_db::DbPool, task_id: &str) -> Option<String> {
+    sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT source_path FROM narrate_direct_plans WHERE task_id = ?",
+    )
+    .bind(task_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r.0)
+}
+
+/// How many OTHER tasks resolve to the same source file.
+async fn count_shared_source(
+    state: &AppState,
+    exclude_task_id: &str,
+    main: &std::path::Path,
+) -> i64 {
+    let target = norm_path(main);
+    let temp_dir = PathBuf::from(&state.config.temp_dir);
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, source_url, source_type FROM tasks WHERE id != ?",
+    )
+    .bind(exclude_task_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let mut count = 0i64;
+    for (oid, ourl, otype) in rows {
+        let dsp = if otype == "narrate-direct" { direct_source_path(&state.db, &oid).await } else { None };
+        let resolved = resolve_source_files(&temp_dir, &ourl, &otype, dsp.as_deref());
+        if let Some(m) = resolved.main {
+            if norm_path(&m) == target {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+async fn dir_size(root: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let Ok(rd) = tokio::fs::read_dir(&p).await else { continue };
+        let mut rd = rd;
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            match entry.file_type().await {
+                Ok(ft) if ft.is_dir() => stack.push(path),
+                Ok(_) => {
+                    if let Ok(md) = entry.metadata().await {
+                        total += md.len();
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// (total bytes, files to remove) for a task's outputs: its output dir plus
+/// any clip files recorded outside it (deduped by canonical path).
+async fn output_files_and_size(state: &AppState, task_id: &str) -> (u64, Vec<PathBuf>) {
+    let out_dir = PathBuf::from(&state.config.output_dir).join(task_id);
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut size = dir_size(&out_dir).await;
+    let clips: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT file_path, clean_path FROM generated_clips WHERE task_id = ?",
+    )
+    .bind(task_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let out_dir_norm = norm_path(&out_dir);
+    for (fp, cp) in clips {
+        for cand in [Some(fp), cp] {
+            if let Some(c) = cand.filter(|s| !s.trim().is_empty()) {
+                let p = PathBuf::from(&c);
+                let np = norm_path(&p);
+                // Files inside the output dir are already counted by dir_size.
+                if np.starts_with(&out_dir_norm) {
+                    continue;
+                }
+                if seen.insert(np) {
+                    if let Ok(md) = tokio::fs::metadata(&p).await {
+                        size += md.len();
+                        files.push(p);
+                    }
+                }
+            }
+        }
+    }
+    (size, files)
+}
+
+async fn task_source_info(
+    state: &AppState,
+    task_id: &str,
+) -> Result<(String, String, ResolvedSource, bool, u64, i64), (StatusCode, Json<Value>)> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT source_url, source_type, status FROM tasks WHERE id = ?",
+    )
+    .bind(task_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let (source_url, source_type, status) = row
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Task not found"}))))?;
+    let temp_dir = PathBuf::from(&state.config.temp_dir);
+    let dsp = if source_type == "narrate-direct" {
+        direct_source_path(&state.db, task_id).await
+    } else {
+        None
+    };
+    let resolved = resolve_source_files(&temp_dir, &source_url, &source_type, dsp.as_deref());
+    let (exists, size) = match &resolved.main {
+        Some(p) => match tokio::fs::metadata(p).await {
+            Ok(md) => (true, md.len()),
+            Err(_) => (false, 0),
+        },
+        None => (false, 0),
+    };
+    let shared = match &resolved.main {
+        Some(p) if exists => count_shared_source(state, task_id, p).await,
+        _ => 0,
+    };
+    Ok((source_url, source_type, resolved, exists, size, shared))
+}
+
+async fn task_storage(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // Capture source info before deleting the row, so files can be cleaned up.
-    let source: Option<(String, String)> = sqlx::query_as(
-        "SELECT source_url, source_type FROM tasks WHERE id = ?",
+    let id_str = id.to_string();
+    let (_url, _type, resolved, exists, size, shared) =
+        task_source_info(&state, &id_str).await?;
+    let (output_size, _) = output_files_and_size(&state, &id_str).await;
+    Ok(Json(json!({
+        "task_id": id_str,
+        "source_exists": exists,
+        "source_size_bytes": size,
+        "source_shared_count": shared,
+        "source_path": resolved.main.map(|p| p.to_string_lossy().to_string()),
+        "output_size_bytes": output_size,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeleteQuery {
+    mode: Option<String>,
+}
+
+async fn delete_task(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id_str = id.to_string();
+    let mode = if q.mode.as_deref() == Some("output") { "output" } else { "full" };
+
+    // Capture source info + status before touching anything.
+    let (source_url, source_type, status) = match sqlx::query_as::<_, (String, String, String)>(
+        "SELECT source_url, source_type, status FROM tasks WHERE id = ?",
     )
-    .bind(id.to_string())
+    .bind(&id_str)
     .fetch_optional(&state.db)
     .await
-    .ok()
-    .flatten();
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
+    {
+        Some(r) => r,
+        None => (String::new(), String::new(), String::new()),
+    };
+    if matches!(status.as_str(), "processing" | "queued") {
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "Task is still processing — cancel it first, then delete."}))));
+    }
 
+    let temp_dir = PathBuf::from(&state.config.temp_dir);
+    let dsp = if source_type == "narrate-direct" {
+        direct_source_path(&state.db, &id_str).await
+    } else {
+        None
+    };
+    let resolved = resolve_source_files(&temp_dir, &source_url, &source_type, dsp.as_deref());
+    let source_exists = resolved.main.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let source_size = match &resolved.main {
+        Some(p) => tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0),
+        None => 0,
+    };
+    let shared = if source_exists {
+        count_shared_source(&state, &id_str, resolved.main.as_ref().unwrap()).await
+    } else {
+        0
+    };
+    let (output_size, clip_files) = output_files_and_size(&state, &id_str).await;
+    let out_dir = PathBuf::from(&state.config.output_dir).join(&id_str);
+
+    if mode == "full" && source_exists && shared > 0 {
+        return Err((StatusCode::CONFLICT, Json(json!({
+            "error": format!("Source is shared with {} other task(s) — delete those first, or use Output only.", shared),
+            "shared": shared,
+        }))));
+    }
+
+    // Remove output files (clip files + whole output dir) in both modes.
+    for f in &clip_files {
+        tokio::fs::remove_file(f).await.ok();
+    }
+    tokio::fs::remove_dir_all(&out_dir).await.ok();
+    sqlx::query("DELETE FROM generated_clips WHERE task_id = ?")
+        .bind(&id_str)
+        .execute(&state.db)
+        .await
+        .ok();
+
+    if mode == "output" {
+        // Keep the row + source; mark it so History shows outputs are gone.
+        sqlx::query("UPDATE tasks SET progress_message = 'Output deleted — source retained', updated_at = datetime('now') WHERE id = ?")
+            .bind(&id_str)
+            .execute(&state.db)
+            .await
+            .ok();
+        return Ok(Json(json!({
+            "message": "Output deleted — source retained",
+            "mode": "output",
+            "source_deleted": false,
+            "source_exists": source_exists,
+            "freed_bytes": output_size,
+        })));
+    }
+
+    // mode == "full": row + output gone (above); source too when unshared.
     sqlx::query("DELETE FROM tasks WHERE id = ?")
-        .bind(id.to_string())
+        .bind(&id_str)
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
-    tokio::fs::remove_dir_all(PathBuf::from(&state.config.output_dir).join(id.to_string())).await.ok();
-
-    // Delete the retained source file + extracted-audio sidecar internally.
-    if let Some((source_url, source_type)) = source {
-        let temp_dir = PathBuf::from(&state.config.temp_dir);
-        if source_url.starts_with("upload://") || source_type == "upload" {
-            let name = std::path::Path::new(source_url.strip_prefix("upload://").unwrap_or(&source_url))
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            if !name.is_empty() {
-                let p = temp_dir.join("uploads").join(&name);
-                tokio::fs::remove_file(&p).await.ok();
-                let stem = std::path::Path::new(&name).file_stem().unwrap_or_default().to_string_lossy();
-                tokio::fs::remove_file(temp_dir.join(format!("{}_audio.mp3", stem))).await.ok();
-            }
-        } else if let Some(vid) = extract_video_id_pub(&source_url) {
-            tokio::fs::remove_file(temp_dir.join(format!("{}.mp4", vid))).await.ok();
-            tokio::fs::remove_file(temp_dir.join(format!("{}_audio.mp3", vid))).await.ok();
+    sqlx::query("DELETE FROM ai_crop_checkpoints WHERE task_id = ?")
+        .bind(&id_str)
+        .execute(&state.db)
+        .await
+        .ok();
+    let mut source_deleted = false;
+    if source_exists {
+        if let Some(p) = &resolved.main {
+            tokio::fs::remove_file(p).await.ok();
+            source_deleted = !p.exists();
+        }
+        if let Some(p) = &resolved.audio {
+            tokio::fs::remove_file(p).await.ok();
         }
     }
-    Ok(Json(json!({"message": "Task deleted"})))
+    Ok(Json(json!({
+        "message": "Task deleted",
+        "mode": "full",
+        "source_deleted": source_deleted,
+        "source_exists": source_exists,
+        "freed_bytes": output_size + if source_deleted { source_size } else { 0 },
+    })))
 }
 
 fn extract_video_id_pub(url: &str) -> Option<String> {
