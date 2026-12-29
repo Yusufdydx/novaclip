@@ -10,9 +10,12 @@ import {
 } from 'remotion';
 
 export type CaptionWord = {text: string; start: number; end: number};
-export type CaptionStyle = 'pop' | 'karaoke' | 'beast' | 'minimal';
+export type CaptionStyle = 'pop' | 'karaoke' | 'beast' | 'minimal' | 'none';
 export type LowerThird = {name: string; role: string; fromSec: number; toSec: number} | null;
-export type ZoomSegment = {fromSec: number; toSec: number; scale: number};
+// scale defensive: backend normalises to required, but tolerate legacy shapes.
+export type ZoomSegment = {fromSec?: number; toSec?: number; start?: number; end?: number; scale?: number};
+export type Callout = {text: string; fromSec?: number; toSec?: number; start?: number; end?: number; x?: number; y?: number; color?: string};
+export type ShakeSegment = {fromSec?: number; toSec?: number; start?: number; end?: number; intensity?: number};
 
 export type DesignVideoProps = {
   sourceSrc: string | null;
@@ -29,6 +32,10 @@ export type DesignVideoProps = {
   lowerThird: LowerThird;
   zoomSegments: ZoomSegment[];
   backgroundColor: string;
+  trimStartSec?: number | null;
+  trimEndSec?: number | null;
+  callouts?: Callout[];
+  shakeSegments?: ShakeSegment[];
 };
 
 export const defaultDesignVideoProps: DesignVideoProps = {
@@ -43,6 +50,10 @@ export const defaultDesignVideoProps: DesignVideoProps = {
   lowerThird: null,
   zoomSegments: [],
   backgroundColor: '#000000',
+  trimStartSec: null,
+  trimEndSec: null,
+  callouts: [],
+  shakeSegments: [],
 };
 
 const FONT = 'Arial, Helvetica, sans-serif';
@@ -73,11 +84,16 @@ function chunkCaptions(captions: CaptionWord[]): Chunk[] {
   return chunks;
 }
 
-function zoomScaleAt(frame: number, fps: number, segments: ZoomSegment[]): number {
+function zoomScaleAt(currentSec: number, fps: number, segments: ZoomSegment[]): number {
+  // Seconds-based (trim offset applied by caller via currentSec).
+  const frame = Math.round(currentSec * fps);
   let scale = 1;
   for (const seg of segments || []) {
-    const from = Math.round(seg.fromSec * fps);
-    const to = Math.round(seg.toSec * fps);
+    const fromSec = seg.fromSec ?? seg.start ?? 0;
+    const toSec = seg.toSec ?? seg.end ?? 0;
+    const segScale = seg.scale ?? 1.15;
+    const from = Math.round(fromSec * fps);
+    const to = Math.round(toSec * fps);
     if (frame < from) continue;
     if (frame >= to) {
       // After segment ends, reset (unless a later segment applies).
@@ -85,12 +101,12 @@ function zoomScaleAt(frame: number, fps: number, segments: ZoomSegment[]): numbe
       continue;
     }
     // Inside segment: 8-frame ramp in, hold, 8-frame ramp out.
-    let s = interpolate(frame, [from, from + 8], [1, seg.scale], {
+    let s = interpolate(frame, [from, from + 8], [1, segScale], {
       extrapolateLeft: 'clamp',
       extrapolateRight: 'clamp',
     });
     if (frame > to - 8) {
-      s = interpolate(frame, [to - 8, to], [seg.scale, 1], {
+      s = interpolate(frame, [to - 8, to], [segScale, 1], {
         extrapolateLeft: 'clamp',
         extrapolateRight: 'clamp',
       });
@@ -105,9 +121,6 @@ const clamp01 = (v: number) => interpolate(v, [0, 1], [0, 1], {extrapolateLeft: 
 export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
   const frame = useCurrentFrame();
   const {fps, width, height} = useVideoConfig();
-  const currentSec = frame / fps;
-  const unit = width / 720; // scale type/layout off the 720-wide design width
-
   const {
     sourceSrc,
     hookTitle,
@@ -119,7 +132,16 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
     lowerThird,
     zoomSegments,
     backgroundColor,
+    trimStartSec,
+    trimEndSec,
+    callouts,
+    shakeSegments,
   } = {...defaultDesignVideoProps, ...props};
+  const trimStart = trimStartSec || 0;
+  // Timings (captions/lowerThird/zoom/callouts/shake) are in SOURCE coords;
+  // the composition clock starts at 0, so offset by trimStart.
+  const currentSec = trimStart + frame / fps;
+  const unit = width / 720; // scale type/layout off the 720-wide design width
 
   const resolvedSrc = sourceSrc
     ? sourceSrc.startsWith('http://') || sourceSrc.startsWith('https://') || sourceSrc.startsWith('/')
@@ -127,7 +149,7 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
       : staticFile(sourceSrc)
     : null;
 
-  const zoom = zoomScaleAt(frame, fps, zoomSegments || []);
+  const zoom = zoomScaleAt(currentSec, fps, zoomSegments || []);
 
   // --- Hook title ---
   const hookFrom = 5;
@@ -151,12 +173,15 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
   let ltTranslateX = 0;
   let ltOpacity = 0;
   if (lowerThird) {
-    const fromF = Math.round(lowerThird.fromSec * fps);
-    const toF = Math.round(lowerThird.toSec * fps);
-    if (frame >= fromF && frame < toF) {
+    const ltFromSec = lowerThird.fromSec ?? 0;
+    const ltToSec = lowerThird.toSec ?? 0;
+    const fromF = Math.round(ltFromSec * fps);
+    const toF = Math.round(ltToSec * fps);
+    const ltFrame = Math.round(currentSec * fps);
+    if (ltFrame >= fromF && ltFrame < toF) {
       ltVisible = true;
-      const inP = spring({frame: frame - fromF, fps, config: {damping: 100, stiffness: 180, mass: 0.6}});
-      const outP = interpolate(frame, [toF - 10, toF], [1, 0], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'});
+      const inP = spring({frame: ltFrame - fromF, fps, config: {damping: 100, stiffness: 180, mass: 0.6}});
+      const outP = interpolate(ltFrame, [toF - 10, toF], [1, 0], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'});
       const p = Math.min(inP, outP);
       ltOpacity = clamp01(p);
       ltTranslateX = interpolate(p, [0, 1], [-60 * unit, 0], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'});
@@ -165,14 +190,47 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
 
   const captionFontSize = (captionStyle === 'minimal' ? 30 : captionStyle === 'beast' ? 56 : 48) * unit;
 
+  // --- Shake (applied to outermost content wrapper) ---
+  let shakeDx = 0;
+  let shakeDy = 0;
+  for (const seg of shakeSegments || []) {
+    const fromSec = seg.fromSec ?? seg.start ?? 0;
+    const toSec = seg.toSec ?? seg.end ?? 0;
+    if (currentSec >= fromSec && currentSec < toSec) {
+      const intensityPx = (seg.intensity ?? 6) * unit;
+      shakeDx = Math.sin(frame * 1.7) * intensityPx;
+      shakeDy = Math.cos(frame * 2.3) * intensityPx;
+      break;
+    }
+  }
+
+  // --- Callouts (source-coord timings) ---
+  const activeCallouts = (callouts || []).filter((c) => {
+    const fromSec = c.fromSec ?? c.start ?? 0;
+    const toSec = c.toSec ?? c.end ?? 0;
+    return Boolean(c.text) && currentSec >= fromSec && currentSec < toSec;
+  });
+
   return (
     <AbsoluteFill style={{backgroundColor: backgroundColor || '#000000', fontFamily: FONT, overflow: 'hidden'}}>
+      <div
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          transform: `translate(${shakeDx}px, ${shakeDy}px)`,
+        }}
+      >
       {/* Source video / colored background */}
       <AbsoluteFill style={{transform: `scale(${zoom})`}}>
         {resolvedSrc ? (
           <OffthreadVideo
             src={resolvedSrc}
             style={{width: '100%', height: '100%', objectFit: 'cover'}}
+            trimBefore={trimStart > 0 ? Math.round(trimStart * fps) : undefined}
+            trimAfter={trimEndSec ? Math.round(trimEndSec * fps) : undefined}
           />
         ) : null}
       </AbsoluteFill>
@@ -208,17 +266,18 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
         </div>
       ) : null}
 
-      {/* Captions — bottom-center safe area, above bottom 18% */}
-      {activeChunk ? (
+      {/* Captions — bottom-center safe area, above bottom 18%; right offset
+          keeps words clear of portrait (TikTok) side buttons. */}
+      {captionStyle !== 'none' && activeChunk ? (
         <div
           style={{
             position: 'absolute',
-            left: 0,
-            right: 0,
+            left: '4%',
+            right: '12%',
             bottom: `${Math.round(height * 0.18)}px`,
             display: 'flex',
             justifyContent: 'center',
-            padding: `0 ${28 * unit}px`,
+            padding: 0,
           }}
         >
           <div
@@ -228,7 +287,7 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
               justifyContent: 'center',
               alignItems: 'baseline',
               gap: `${10 * unit}px`,
-              maxWidth: '92%',
+              maxWidth: 'none',
               textAlign: 'center',
               ...(captionStyle === 'pop'
                 ? {backgroundColor: 'rgba(0,0,0,0.45)', borderRadius: 16 * unit, padding: `${10 * unit}px ${18 * unit}px`}
@@ -243,7 +302,7 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
               let opacity = 1;
 
               if (captionStyle === 'pop') {
-                const s = spring({frame: frame - Math.round(word.start * fps), fps, config: {damping: 12, stiffness: 220, mass: 0.5}});
+                const s = spring({frame: Math.round((currentSec - word.start) * fps), fps, config: {damping: 12, stiffness: 220, mass: 0.5}});
                 scale = isActive ? 1 + 0.25 * clamp01(s) : 1;
                 color = isActive ? accentColor : '#FFFFFF';
                 opacity = isPast ? 0.85 : 1;
@@ -316,6 +375,43 @@ export const DesignVideo: React.FC<DesignVideoProps> = (props) => {
           </div>
         </div>
       ) : null}
+
+      {/* Callouts */}
+      {activeCallouts.map((c, i) => {
+        const fromSec = c.fromSec ?? c.start ?? 0;
+        const x = c.x ?? 0.5;
+        const y = c.y ?? 0.5;
+        const scaleIn = spring({
+          frame: Math.round(currentSec * fps) - Math.round(fromSec * fps),
+          fps,
+          config: {damping: 100, stiffness: 180, mass: 0.6},
+        });
+        return (
+          <div
+            key={`${i}-${c.text}`}
+            style={{
+              position: 'absolute',
+              left: `${x * 100}%`,
+              top: `${y * 100}%`,
+              transform: `translate(-50%, -50%) scale(${interpolate(clamp01(scaleIn), [0, 1], [0.85, 1], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'})})`,
+              opacity: clamp01(scaleIn),
+              backgroundColor: 'rgba(0,0,0,0.6)',
+              border: `${2 * unit}px solid ${c.color || accentColor}`,
+              borderRadius: 12 * unit,
+              padding: `${10 * unit}px ${18 * unit}px`,
+              maxWidth: '70%',
+              textAlign: 'center',
+              color: '#FFFFFF',
+              fontSize: 28 * unit,
+              fontWeight: 800,
+              lineHeight: 1.2,
+            }}
+          >
+            {c.text}
+          </div>
+        );
+      })}
+      </div>
     </AbsoluteFill>
   );
 };

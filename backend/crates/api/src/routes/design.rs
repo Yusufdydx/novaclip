@@ -1,9 +1,11 @@
 use axum::{
     extract::{Path, State},
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     routing::{delete, get, post},
     Json, Router,
 };
+use std::io::SeekFrom;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sqlx::Row;
@@ -33,7 +35,7 @@ pub fn design_router() -> Router<AppState> {
         .route("/design/sources", get(list_sources))
 }
 
-const JOB_COLUMNS: &str = "id, source_mode, source_task_id, source_clip_id, source_url, source_file, brief, caption_style, quality, status, spec_json, stills_json, render_id, output_file, error, created_at, updated_at";
+const JOB_COLUMNS: &str = "id, source_mode, source_task_id, source_clip_id, source_url, source_file, brief, caption_style, quality, status, spec_json, stills_json, render_id, output_file, error, created_at, updated_at, spec_source";
 
 fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let parse = |col: &str| -> Value {
@@ -62,6 +64,7 @@ fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "error": row.get::<Option<String>, _>("error"),
         "created_at": row.get::<String, _>("created_at"),
         "updated_at": row.get::<String, _>("updated_at"),
+        "spec_source": row.get::<Option<String>, _>("spec_source"),
     })
 }
 
@@ -95,7 +98,23 @@ fn whitelist_caption_style(v: Option<&str>) -> &'static str {
         Some("karaoke") => "karaoke",
         Some("beast") => "beast",
         Some("minimal") => "minimal",
+        Some("none") => "none",
         _ => "pop",
+    }
+}
+
+fn is_hex_color(v: &str) -> bool {
+    // Strict #RRGGBB: exactly 7 chars, '#' + 6 hex digits.
+    v.len() == 7
+        && v.starts_with('#')
+        && v[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn push_warning(spec: &mut Map<String, Value>, msg: String) {
+    let entry = spec.entry("warnings".to_string()).or_insert_with(|| json!([]));
+    match entry {
+        Value::Array(arr) => arr.push(json!(msg)),
+        other => *other = json!([msg]),
     }
 }
 
@@ -293,6 +312,24 @@ async fn delete_job(
             }
         }
     }
+    // Owned input copy (url mode downloads into design_data/inputs/): only
+    // delete when the source lives under an "inputs" dir inside design_data,
+    // addressed by basename only (never delete workspace clip files).
+    if let Some(source_file) = row.get::<Option<String>, _>("source_file") {
+        let p = StdPath::new(&source_file);
+        let parent_is_inputs = p.parent()
+            .and_then(|par| par.file_name())
+            .map(|n| n == "inputs")
+            .unwrap_or(false);
+        if parent_is_inputs && p.starts_with(&state.config.design_data_dir) {
+            if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                let input_path = StdPath::new(&state.config.design_data_dir).join("inputs").join(&name);
+                if tokio::fs::remove_file(&input_path).await.is_ok() {
+                    removed.push(name);
+                }
+            }
+        }
+    }
     sqlx::query("DELETE FROM design_jobs WHERE id = ?")
         .bind(&id).execute(&state.db).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -356,21 +393,6 @@ fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-fn clamp_timing(obj: &mut Map<String, Value>, start_key: &str, end_key: &str, duration: f64) {
-    let start = obj.get(start_key).and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, duration);
-    let mut end = obj.get(end_key).and_then(|v| v.as_f64()).unwrap_or(duration).clamp(0.0, duration);
-    if end <= start {
-        end = (start + 0.1).min(duration).max(start);
-        if end <= start {
-            obj.insert(start_key.to_string(), json!(start));
-            obj.insert(end_key.to_string(), json!(end));
-            return;
-        }
-    }
-    obj.insert(start_key.to_string(), json!(start));
-    obj.insert(end_key.to_string(), json!(end));
-}
-
 fn sanitize_captions(raw: &Value, duration: f64) -> Option<Value> {
     let arr = raw.as_array()?;
     let mut out: Vec<Value> = Vec::new();
@@ -388,26 +410,179 @@ fn sanitize_captions(raw: &Value, duration: f64) -> Option<Value> {
     if out.is_empty() { None } else { Some(json!(out)) }
 }
 
-fn sanitize_segments(raw: &Value, duration: f64) -> Option<Value> {
+fn timing_pair(obj: &Map<String, Value>, duration: f64) -> Option<(f64, f64)> {
+    // Accept {fromSec,toSec} or {start,end}; both must be present numbers.
+    let start = obj.get("fromSec").and_then(|v| v.as_f64())
+        .or_else(|| obj.get("start").and_then(|v| v.as_f64()))?
+        .clamp(0.0, duration);
+    let end = obj.get("toSec").and_then(|v| v.as_f64())
+        .or_else(|| obj.get("end").and_then(|v| v.as_f64()))?
+        .clamp(0.0, duration);
+    if end <= start { None } else { Some((start, end)) }
+}
+
+fn sanitize_zoom_segments(raw: &Value, duration: f64) -> Option<Value> {
     let arr = raw.as_array()?;
     let mut out: Vec<Value> = Vec::new();
     for item in arr {
         let Some(obj) = item.as_object() else { continue };
-        let mut o = obj.clone();
-        for (sk, ek) in [("start", "end"), ("fromSec", "toSec")] {
-            if o.contains_key(sk) && o.contains_key(ek) {
-                clamp_timing(&mut o, sk, ek, duration);
-                out.push(Value::Object(o));
-                break;
+        let Some((from_sec, to_sec)) = timing_pair(obj, duration) else { continue };
+        let scale = obj.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.15).clamp(1.0, 2.5);
+        out.push(json!({"fromSec": from_sec, "toSec": to_sec, "scale": scale}));
+        if out.len() >= 20 { break; }
+    }
+    if out.is_empty() { None } else { Some(json!(out)) }
+}
+
+fn sanitize_lower_third(raw: &Value, duration: f64) -> Option<Value> {
+    let obj = raw.as_object()?;
+    let name = obj.get("name").and_then(|v| v.as_str())?;
+    if name.trim().is_empty() { return None; }
+    let role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    let (from_sec, to_sec) = timing_pair(obj, duration)?;
+    Some(json!({
+        "name": name.trim(),
+        "role": role.trim(),
+        "fromSec": from_sec,
+        "toSec": to_sec,
+    }))
+}
+
+fn sanitize_callouts(raw: &Value, duration: f64) -> Option<Value> {
+    let arr = raw.as_array()?;
+    let mut out: Vec<Value> = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let Some(text) = obj.get("text").and_then(|v| v.as_str()) else { continue };
+        if text.trim().is_empty() { continue; }
+        let Some((from_sec, to_sec)) = timing_pair(obj, duration) else { continue };
+        let x = obj.get("x").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
+        let y = obj.get("y").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
+        let mut o = json!({
+            "text": truncate_chars(text.trim(), 120),
+            "fromSec": from_sec,
+            "toSec": to_sec,
+            "x": x,
+            "y": y,
+        });
+        if let Some(c) = obj.get("color").and_then(|v| v.as_str()) {
+            if is_hex_color(c) {
+                o["color"] = json!(c);
+            }
+        }
+        out.push(o);
+        if out.len() >= 20 { break; }
+    }
+    if out.is_empty() { None } else { Some(json!(out)) }
+}
+
+fn sanitize_shake_segments(raw: &Value, duration: f64) -> Option<Value> {
+    let arr = raw.as_array()?;
+    let mut out: Vec<Value> = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let Some((from_sec, to_sec)) = timing_pair(obj, duration) else { continue };
+        let intensity = obj.get("intensity").and_then(|v| v.as_f64()).unwrap_or(6.0).clamp(0.0, 20.0);
+        out.push(json!({"fromSec": from_sec, "toSec": to_sec, "intensity": intensity}));
+        if out.len() >= 20 { break; }
+    }
+    if out.is_empty() { None } else { Some(json!(out)) }
+}
+
+const OVERRIDE_KEYS: &[&str] = &[
+    "hookTitle", "hookUntilSec", "accentColor", "titleColor", "backgroundColor",
+    "captionStyle", "captions", "lowerThird", "zoomSegments", "callouts",
+    "shakeSegments", "trimStartSec", "trimEndSec", "durationSeconds", "aspect",
+];
+
+/// Apply user overrides onto an existing spec object. `duration` is the
+/// SOURCE-coordinate duration used to clamp timings. Trim/durationSeconds/
+/// aspect are handled by the caller (they affect spec dimensions/length);
+/// here they are recognised (no warning) but not applied.
+fn apply_overrides(spec_obj: &mut Map<String, Value>, overrides: &Map<String, Value>, duration: f64) {
+    for key in overrides.keys() {
+        if !OVERRIDE_KEYS.contains(&key.as_str()) {
+            push_warning(spec_obj, format!("ignored unknown field: {}", key));
+        }
+    }
+    if let Some(v) = overrides.get("hookTitle").and_then(|v| v.as_str()) {
+        if !v.trim().is_empty() {
+            spec_obj.insert("hookTitle".into(), json!(truncate_chars(v.trim(), 120)));
+        }
+    }
+    if let Some(v) = overrides.get("hookUntilSec").and_then(|v| v.as_f64()) {
+        spec_obj.insert("hookUntilSec".into(), json!(v.clamp(0.5, duration.max(0.5))));
+    }
+    for key in ["accentColor", "titleColor", "backgroundColor"] {
+        if let Some(v) = overrides.get(key).and_then(|v| v.as_str()) {
+            if is_hex_color(v) {
+                spec_obj.insert(key.into(), json!(v));
             }
         }
     }
-    if out.is_empty() { None } else { Some(json!(out)) }
+    if let Some(v) = overrides.get("captionStyle").and_then(|v| v.as_str()) {
+        if matches!(v, "pop" | "karaoke" | "beast" | "minimal" | "none") {
+            spec_obj.insert("captionStyle".into(), json!(v));
+        }
+    }
+    if let Some(v) = overrides.get("captions") {
+        if spec_obj.get("captionStyle").and_then(|s| s.as_str()) != Some("none") {
+            match sanitize_captions(v, duration) {
+                Some(c) => { spec_obj.insert("captions".into(), c); }
+                None => {
+                    if v.as_array().map(|a| a.is_empty()).unwrap_or(false) {
+                        spec_obj.insert("captions".into(), json!([]));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(v) = overrides.get("lowerThird") {
+        match v {
+            Value::Null => { spec_obj.insert("lowerThird".into(), Value::Null); }
+            _ => {
+                if let Some(lt) = sanitize_lower_third(v, duration) {
+                    spec_obj.insert("lowerThird".into(), lt);
+                }
+            }
+        }
+    }
+    if let Some(v) = overrides.get("zoomSegments") {
+        match sanitize_zoom_segments(v, duration) {
+            Some(z) => { spec_obj.insert("zoomSegments".into(), z); }
+            None => {
+                if v.as_array().map(|a| a.is_empty()).unwrap_or(false) {
+                    spec_obj.insert("zoomSegments".into(), json!([]));
+                }
+            }
+        }
+    }
+    if let Some(v) = overrides.get("callouts") {
+        match sanitize_callouts(v, duration) {
+            Some(c) => { spec_obj.insert("callouts".into(), c); }
+            None => {
+                if v.as_array().map(|a| a.is_empty()).unwrap_or(false) {
+                    spec_obj.insert("callouts".into(), json!([]));
+                }
+            }
+        }
+    }
+    if let Some(v) = overrides.get("shakeSegments") {
+        match sanitize_shake_segments(v, duration) {
+            Some(s) => { spec_obj.insert("shakeSegments".into(), s); }
+            None => {
+                if v.as_array().map(|a| a.is_empty()).unwrap_or(false) {
+                    spec_obj.insert("shakeSegments".into(), json!([]));
+                }
+            }
+        }
+    }
 }
 
 async fn generate_spec(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: Option<Json<Value>>,
 ) -> Result<Json<Value>, ApiErr> {
     let row = fetch_row(&state, &id).await?;
     let brief = row.get::<String, _>("brief");
@@ -416,117 +591,258 @@ async fn generate_spec(
     let source_mode = row.get::<String, _>("source_mode");
     let source_file = row.get::<Option<String>, _>("source_file");
     let source_task_id = row.get::<Option<String>, _>("source_task_id");
+    let existing_spec: Option<Value> = row.get::<Option<String>, _>("spec_json")
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object());
 
+    // Optional JSON body: {} / {gemini_key} / no body -> generate fresh as before.
+    let body_val: Value = match body {
+        Some(Json(v)) => v,
+        None => Value::Null,
+    };
+    let overrides: Option<Map<String, Value>> = body_val.get("overrides")
+        .and_then(|v| v.as_object()).cloned();
+    let regenerate = body_val.get("regenerate")
+        .and_then(|v| v.as_bool()).unwrap_or(false);
+    let use_existing = overrides.is_some() && existing_spec.is_some() && !regenerate;
+
+    // Source-coordinate duration (captions/lowerThird/zoom timings are in this space).
     let mut duration = 8.0;
     if let Some(sf) = &source_file {
         let probed = novaclip_worker::pipeline::download::get_video_duration(StdPath::new(sf)).await.unwrap_or(0.0);
         duration = if probed > 0.0 { probed } else { 10.0 };
+    } else if use_existing {
+        // Describe mode + previously trimmed spec: durationInSeconds was the
+        // trimmed length, so reconstruct an approximate source duration.
+        if let Some(es) = &existing_spec {
+            let cur = es.get("durationInSeconds").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let t_start = es.get("trimStartSec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let t_end = es.get("trimEndSec").and_then(|v| v.as_f64());
+            let est = match t_end {
+                Some(e) => cur.max(e),
+                None => cur + t_start,
+            };
+            if est > 0.0 { duration = est; }
+        }
+    }
+    // durationSeconds override only applies in describe mode (no source file).
+    if source_file.is_none() {
+        if let Some(d) = overrides.as_ref()
+            .and_then(|ov| ov.get("durationSeconds"))
+            .and_then(|v| v.as_f64())
+        {
+            duration = d.clamp(1.0, 600.0);
+        }
     }
     let (height, width) = quality_dims(&quality);
 
-    let hook_title = {
-        let first = brief.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
-        let first = first.split(['.', '!', '?']).next().unwrap_or("").trim();
-        if first.is_empty() { "HOOK".to_string() } else { truncate_chars(first, 60) }
-    };
-    let captions: Vec<Value> = {
-        let words: Vec<&str> = brief.split_whitespace().collect();
-        if words.is_empty() {
-            vec![json!({"text": "Hello", "start": 0.2, "end": 0.8})]
-        } else {
-            words.iter().enumerate().map(|(i, w)| {
-                let start = 0.2 + i as f64 * 0.4;
-                let end = (start + 0.35).min(duration).max(start);
-                json!({"text": w, "start": start, "end": end})
-            }).collect()
-        }
-    };
-    let source_src = source_file.as_ref().map(|s| {
-        StdPath::new(s).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| s.clone())
-    });
-    let mut spec = json!({
-        "width": width,
-        "height": height,
-        "durationInSeconds": duration,
-        "durationInFrames": (duration * 30.0).round() as i64,
-        "fps": 30,
-        "hookTitle": hook_title,
-        "hookUntilSec": (duration / 3.0).min(3.0),
-        "accentColor": "#FFD400",
-        "titleColor": "#FFFFFF",
-        "backgroundColor": "#111111",
-        "captionStyle": caption_style,
-        "captions": captions,
-        "lowerThird": Value::Null,
-        "zoomSegments": json!([]),
-        "sourceSrc": source_src,
-    });
-
-    let source_title = match &source_task_id {
-        Some(tid) => {
-            let t: Option<String> = sqlx::query_scalar("SELECT source_title FROM tasks WHERE id = ?")
-                .bind(tid).fetch_optional(&state.db).await.ok().flatten();
-            t.unwrap_or_default()
-        }
-        None => String::new(),
-    };
-    let system = "You are a short-video design director. Return ONLY JSON matching this schema keys: \
-        hookTitle (string), hookUntilSec (number seconds), accentColor (#RRGGBB), titleColor (#RRGGBB), \
-        backgroundColor (#RRGGBB), captionStyle (one of pop|karaoke|beast|minimal), \
-        captions (array of {text,start,end} seconds within duration), \
-        lowerThird (null or {name,role,fromSec,toSec}), zoomSegments (array of {start,end} seconds). \
-        No markdown, no extra keys.";
-    let user = format!(
-        "mode={}\nbrief={}\nsource_title={}\ndurationInSeconds={}\nwidth={} height={} (quality {})\ncaptionStyle={}",
-        source_mode, brief, source_title, duration, width, height, quality, caption_style
-    );
-    let mut spec_source = "fallback";
-    if let Ok(gemini) = gemini_json(&state, system, user).await {
-        if let Some(g) = gemini.as_object() {
-            spec_source = "gemini";
+    let mut spec: Value;
+    let mut spec_source: &str;
+    if use_existing {
+        spec = existing_spec.clone().unwrap();
+        {
             let obj = spec.as_object_mut().expect("spec object");
-            if let Some(v) = g.get("hookTitle").and_then(|v| v.as_str()) {
-                if !v.trim().is_empty() { obj.insert("hookTitle".into(), json!(truncate_chars(v.trim(), 120))); }
+            if !matches!(obj.get("warnings"), Some(Value::Array(_))) {
+                obj.insert("warnings".into(), json!([]));
             }
-            if let Some(v) = g.get("hookUntilSec").and_then(|v| v.as_f64()) {
-                obj.insert("hookUntilSec".into(), json!(v.clamp(0.5, duration)));
+            apply_overrides(obj, overrides.as_ref().unwrap(), duration);
+        }
+        spec_source = "edited";
+    } else {
+        let hook_title = {
+            let first = brief.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
+            if first.is_empty() { "HOOK".to_string() } else { truncate_chars(first, 60) }
+        };
+        let source_src = source_file.as_ref().map(|s| {
+            StdPath::new(s).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| s.clone())
+        });
+        spec = json!({
+            "width": width,
+            "height": height,
+            "durationInSeconds": duration,
+            "durationInFrames": (duration * 30.0).round() as i64,
+            "fps": 30,
+            "hookTitle": hook_title,
+            "hookUntilSec": (duration / 3.0).min(3.0),
+            "accentColor": "#FFD400",
+            "titleColor": "#FFFFFF",
+            "backgroundColor": "#111111",
+            "captionStyle": caption_style,
+            "captions": json!([]),
+            "lowerThird": Value::Null,
+            "zoomSegments": json!([]),
+            "callouts": json!([]),
+            "shakeSegments": json!([]),
+            "trimStartSec": Value::Null,
+            "trimEndSec": Value::Null,
+            "warnings": json!([]),
+            "sourceSrc": source_src,
+        });
+
+        let source_title = match &source_task_id {
+            Some(tid) => {
+                let t: Option<String> = sqlx::query_scalar("SELECT source_title FROM tasks WHERE id = ?")
+                    .bind(tid).fetch_optional(&state.db).await.ok().flatten();
+                t.unwrap_or_default()
             }
-            for key in ["accentColor", "titleColor", "backgroundColor"] {
-                if let Some(v) = g.get(key).and_then(|v| v.as_str()) {
-                    if v.starts_with('#') && v.len() <= 32 { obj.insert(key.into(), json!(v)); }
-                }
-            }
-            if let Some(v) = g.get("captionStyle").and_then(|v| v.as_str()) {
-                let s = whitelist_caption_style(Some(v));
-                obj.insert("captionStyle".into(), json!(s));
-            }
-            if let Some(v) = g.get("captions") {
-                if let Some(c) = sanitize_captions(v, duration) { obj.insert("captions".into(), c); }
-            }
-            match g.get("lowerThird") {
-                Some(Value::Null) => { obj.insert("lowerThird".into(), Value::Null); }
-                Some(lt) if lt.is_object() => {
-                    let mut o = lt.as_object().cloned().unwrap_or_default();
-                    if o.get("name").and_then(|v| v.as_str()).is_some() && o.get("role").and_then(|v| v.as_str()).is_some() {
-                        if o.contains_key("fromSec") && o.contains_key("toSec") {
-                            clamp_timing(&mut o, "fromSec", "toSec", duration);
-                        }
-                        obj.insert("lowerThird".into(), Value::Object(o));
+            None => String::new(),
+        };
+        let system = "You are a short-video design director. Return ONLY JSON matching this schema keys: \
+            hookTitle (string), hookUntilSec (number seconds), accentColor (#RRGGBB), titleColor (#RRGGBB), \
+            backgroundColor (#RRGGBB), captionStyle (one of pop|karaoke|beast|minimal|none), \
+            captions (array of {text,start,end} seconds within duration), \
+            lowerThird (null or {name,role,fromSec,toSec}), zoomSegments (array of {fromSec,toSec,scale}), \
+            callouts (array of {text,fromSec,toSec,x,y} with x,y fractions 0..1), \
+            shakeSegments (array of {fromSec,toSec}). No markdown, no extra keys.";
+        let user = format!(
+            "mode={}\nbrief={}\nsource_title={}\ndurationInSeconds={}\nwidth={} height={} (quality {})\ncaptionStyle={}",
+            source_mode, brief, source_title, duration, width, height, quality, caption_style
+        );
+        spec_source = "fallback";
+        if let Ok(gemini) = gemini_json(&state, system, user).await {
+            if let Some(g) = gemini.as_object() {
+                spec_source = "gemini";
+                let obj = spec.as_object_mut().expect("spec object");
+                const KNOWN_KEYS: &[&str] = &[
+                    "hookTitle", "hookUntilSec", "accentColor", "titleColor",
+                    "backgroundColor", "captionStyle", "captions", "lowerThird",
+                    "zoomSegments", "callouts", "shakeSegments",
+                ];
+                for key in g.keys() {
+                    if !KNOWN_KEYS.contains(&key.as_str()) {
+                        push_warning(obj, format!("ignored unknown field: {}", key));
                     }
                 }
-                _ => {}
+                if let Some(v) = g.get("hookTitle").and_then(|v| v.as_str()) {
+                    if !v.trim().is_empty() { obj.insert("hookTitle".into(), json!(truncate_chars(v.trim(), 120))); }
+                }
+                if let Some(v) = g.get("hookUntilSec").and_then(|v| v.as_f64()) {
+                    obj.insert("hookUntilSec".into(), json!(v.clamp(0.5, duration.max(0.5))));
+                }
+                for key in ["accentColor", "titleColor", "backgroundColor"] {
+                    if let Some(v) = g.get(key).and_then(|v| v.as_str()) {
+                        if is_hex_color(v) { obj.insert(key.into(), json!(v)); }
+                    }
+                }
+                // captionStyle is user-authoritative: ignore Gemini's value,
+                // keep the row's caption_style already in the fallback spec.
+                if let Some(v) = g.get("captions") {
+                    if let Some(c) = sanitize_captions(v, duration) { obj.insert("captions".into(), c); }
+                }
+                match g.get("lowerThird") {
+                    Some(Value::Null) => { obj.insert("lowerThird".into(), Value::Null); }
+                    Some(lt) => {
+                        if let Some(sanitized) = sanitize_lower_third(lt, duration) {
+                            obj.insert("lowerThird".into(), sanitized);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(v) = g.get("zoomSegments") {
+                    if let Some(z) = sanitize_zoom_segments(v, duration) { obj.insert("zoomSegments".into(), z); }
+                }
+                if let Some(v) = g.get("callouts") {
+                    if let Some(c) = sanitize_callouts(v, duration) { obj.insert("callouts".into(), c); }
+                }
+                if let Some(v) = g.get("shakeSegments") {
+                    if let Some(s) = sanitize_shake_segments(v, duration) { obj.insert("shakeSegments".into(), s); }
+                }
             }
-            if let Some(v) = g.get("zoomSegments") {
-                if let Some(z) = sanitize_segments(v, duration) { obj.insert("zoomSegments".into(), z); }
+        }
+
+        if let Some(ov) = &overrides {
+            let obj = spec.as_object_mut().expect("spec object");
+            apply_overrides(obj, ov, duration);
+        }
+    }
+
+    // Finalise: aspect dims, trim -> effective duration, captionStyle=none, defaults.
+    {
+        let obj = spec.as_object_mut().expect("spec object");
+        if let Some(aspect) = overrides.as_ref()
+            .and_then(|ov| ov.get("aspect"))
+            .and_then(|v| v.as_str())
+        {
+            let short: i64 = match quality.as_str() {
+                "1080p" => 1080,
+                "4k" => 2160,
+                _ => 720,
+            };
+            let dims = match aspect {
+                "9:16" => Some((short, short * 16 / 9)),
+                "1:1" => Some((short, short)),
+                "16:9" => Some((short * 16 / 9, short)),
+                _ => None,
+            };
+            if let Some((w, h)) = dims {
+                obj.insert("width".into(), json!(w));
+                obj.insert("height".into(), json!(h));
             }
+        }
+
+        let mut trim_start: Option<f64> = None;
+        let mut trim_end: Option<f64> = None;
+        let mut effective = duration;
+        let ov_has_trim = overrides.as_ref()
+            .map(|ov| ov.contains_key("trimStartSec") || ov.contains_key("trimEndSec"))
+            .unwrap_or(false);
+        if ov_has_trim {
+            let ov = overrides.as_ref().unwrap();
+            let s_raw = ov.get("trimStartSec").and_then(|v| v.as_f64());
+            let e_raw = ov.get("trimEndSec").and_then(|v| v.as_f64());
+            let s = s_raw.unwrap_or(0.0).clamp(0.0, duration);
+            let e = e_raw.unwrap_or(duration).clamp(0.0, duration);
+            if e > s {
+                trim_start = s_raw.map(|_| s);
+                trim_end = e_raw.map(|_| e);
+                effective = e - s;
+            }
+        } else if use_existing {
+            if let Some(es) = &existing_spec {
+                let s_raw = es.get("trimStartSec").and_then(|v| v.as_f64());
+                let e_raw = es.get("trimEndSec").and_then(|v| v.as_f64());
+                if s_raw.is_some() || e_raw.is_some() {
+                    let s = s_raw.unwrap_or(0.0).clamp(0.0, duration);
+                    let e = e_raw.unwrap_or(duration).clamp(0.0, duration);
+                    if e > s {
+                        trim_start = s_raw.map(|_| s);
+                        trim_end = e_raw.map(|_| e);
+                        effective = e - s;
+                    }
+                }
+            }
+        }
+        if effective <= 0.0 { effective = duration; }
+        obj.insert("trimStartSec".into(), match trim_start {
+            Some(v) => json!(v),
+            None => Value::Null,
+        });
+        obj.insert("trimEndSec".into(), match trim_end {
+            Some(v) => json!(v),
+            None => Value::Null,
+        });
+        obj.insert("durationInSeconds".into(), json!(effective));
+        obj.insert("durationInFrames".into(), json!((effective * 30.0).round() as i64));
+        if !matches!(obj.get("warnings"), Some(Value::Array(_))) {
+            obj.insert("warnings".into(), json!([]));
+        }
+        for key in ["callouts", "shakeSegments", "zoomSegments"] {
+            if !obj.contains_key(key) {
+                obj.insert(key.into(), json!([]));
+            }
+        }
+        if obj.get("captionStyle").and_then(|s| s.as_str()) == Some("none") {
+            obj.insert("captions".into(), json!([]));
         }
     }
 
     // Design service resolves the source via sourceFileRel basename search.
     spec["sourceSrc"] = Value::Null;
     let spec_str = serde_json::to_string(&spec).unwrap_or_default();
-    sqlx::query("UPDATE design_jobs SET spec_json = ?, status = 'spec_ready', error = NULL, updated_at = datetime('now') WHERE id = ?")
+    sqlx::query("UPDATE design_jobs SET spec_json = ?, spec_source = ?, status = 'spec_ready', error = NULL, updated_at = datetime('now') WHERE id = ?")
         .bind(&spec_str)
+        .bind(spec_source)
         .bind(&id)
         .execute(&state.db)
         .await
@@ -668,6 +984,7 @@ fn entry_error(v: &Value) -> Option<String> {
 async fn serve_design_file(
     State(state): State<AppState>,
     Path((_id, filename)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, ApiErr> {
     let lower = filename.to_lowercase();
     if !(lower.ends_with(".png") || lower.ends_with(".mp4")) {
@@ -680,9 +997,50 @@ async fn serve_design_file(
     let candidates = [base.join("stills").join(&filename), base.join("renders").join(&filename)];
     let path = candidates.into_iter().find(|p| p.exists())
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "File not found"))?;
-    let file = tokio::fs::File::open(&path).await
+    let total = tokio::fs::metadata(&path).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .len();
+    // Parse a single-range "bytes=start-end" header (also suffix / open-ended).
+    let range: Option<(u64, u64)> = if total == 0 {
+        None
+    } else {
+        headers.get(axum::http::header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes="))
+            .and_then(|v| v.split(',').next())
+            .and_then(|range| {
+                let mut parts = range.splitn(2, '-');
+                let start_s = parts.next()?.trim();
+                let end_s = parts.next()?.trim();
+                if start_s.is_empty() {
+                    // Suffix range: last N bytes.
+                    let suffix: u64 = end_s.parse().ok()?;
+                    if suffix == 0 { return None; }
+                    let start = total.saturating_sub(suffix);
+                    Some((start, total - 1))
+                } else {
+                    let start: u64 = start_s.parse().ok()?;
+                    let end: u64 = if end_s.is_empty() {
+                        total - 1
+                    } else {
+                        end_s.parse().ok()?
+                    };
+                    let end = end.min(total - 1);
+                    if start >= total || end < start { None } else { Some((start, end)) }
+                }
+            })
+    };
+    let (status, start, length) = match range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
+        None => (StatusCode::OK, 0u64, total),
+    };
+    let mut file = tokio::fs::File::open(&path).await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let stream = tokio_util::io::ReaderStream::new(file);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    let stream = tokio_util::io::ReaderStream::new(file.take(length));
     let body = axum::body::Body::from_stream(stream);
     let content_type: HeaderValue = if lower.ends_with(".png") {
         HeaderValue::from_static("image/png")
@@ -691,13 +1049,20 @@ async fn serve_design_file(
     };
     let content_disp = HeaderValue::try_from(format!("inline; filename=\"{}\"", filename))
         .unwrap_or_else(|_| HeaderValue::from_static("inline"));
-    Ok((
-        [
-            (axum::http::header::CONTENT_TYPE, content_type),
-            (axum::http::header::CONTENT_DISPOSITION, content_disp),
-        ],
-        body,
-    ))
+    let mut builder = axum::response::Response::builder()
+        .status(status)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(axum::http::header::CONTENT_DISPOSITION, content_disp)
+        .header(axum::http::header::ACCEPT_RANGES, "bytes")
+        .header(axum::http::header::CONTENT_LENGTH, length);
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            axum::http::header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", start, start + length - 1, total),
+        );
+    }
+    builder.body(body)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn list_sources(State(state): State<AppState>) -> Result<Json<Value>, ApiErr> {

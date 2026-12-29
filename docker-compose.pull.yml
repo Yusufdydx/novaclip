@@ -39,6 +39,7 @@ services:
       - design
 
   design:
+    mem_limit: 1g
     image: ${NOVACLIP_DESIGN_IMAGE:?set NOVACLIP_DESIGN_IMAGE to your GHCR diet design image}
     environment:
       PORT: 8080
