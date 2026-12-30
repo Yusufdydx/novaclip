@@ -1290,8 +1290,10 @@ async fn verify_dispatch_oidc(
     let kid = header.kid.ok_or_else(|| unauthorized("token has no kid"))?;
 
     // Fetch GitHub's JWKS and pick the signing key by kid.
+    // NOTE: jwks_uri from the discovery doc is /.well-known/jwks (no .json).
     let jwks: Value = reqwest::Client::new()
-        .get(format!("{}/.well-known/jwks.json", GH_OIDC_ISSUER))
+        .get(format!("{}/.well-known/jwks", GH_OIDC_ISSUER))
+        .header("User-Agent", "novaclip-vps-dispatch")
         .timeout(std::time::Duration::from_secs(15))
         .send().await
         .map_err(|_| unauthorized("failed to fetch OIDC keys"))?
