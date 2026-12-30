@@ -1517,7 +1517,20 @@ async fn poll_github_render(
 ) -> Option<Value> {
     let run_id = match gh_run_id {
         Some(r) if !r.trim().is_empty() => r,
-        _ => return Some(json!({"pct": 0, "stage": "Queued on GitHub…"})),
+        _ => {
+            // Runner binds gh_run_id on its first OIDC-authenticated request.
+            // If it never appears, the runner died before contacting us.
+            let stale = chrono::NaiveDateTime::parse_from_str(updated_at, "%Y-%m-%d %H:%M:%S")
+                .map(|t| chrono::Utc::now().naive_utc().signed_duration_since(t).num_minutes() > 15)
+                .unwrap_or(false);
+            if stale {
+                let msg = "GitHub render never started (no run bound within 15 min); check Actions runs for render-design".to_string();
+                sqlx::query("UPDATE design_jobs SET status = 'error', error = ?, updated_at = datetime('now') WHERE id = ?")
+                    .bind(&msg).bind(id).execute(&state.db).await.ok();
+                return None;
+            }
+            return Some(json!({"pct": 0, "stage": "Queued on GitHub…"}));
+        }
     };
     if state.config.github_dispatch_token.is_empty() {
         return Some(json!({"pct": 0, "stage": "Rendering on GitHub…"}));

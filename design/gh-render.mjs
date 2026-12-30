@@ -33,13 +33,13 @@ function arg(name, fallback = null) {
 
 async function mintOidcToken() {
   const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-  const header = process.env.ACTIONS_ID_TOKEN_REQUEST_HEADER;
-  if (!url || !header) {
+  const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!url || !requestToken) {
     throw new Error('OIDC env vars not present (not running on a GitHub runner?)');
   }
   const sep = url.includes('?') ? '&' : '?';
   const res = await fetch(`${url}${sep}format=json&audience=${encodeURIComponent(AUDIENCE)}`, {
-    headers: {[header]: '1'},
+    headers: {Authorization: `Bearer ${requestToken}`},
   });
   if (!res.ok) throw new Error(`OIDC token request failed: ${res.status} ${await res.text()}`);
   const body = await res.json();
