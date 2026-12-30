@@ -1470,6 +1470,7 @@ async fn start_render_github(
     let resp = reqwest::Client::new()
         .post(&url)
         .bearer_auth(&state.config.github_dispatch_token)
+        .header("User-Agent", "novaclip-vps-dispatch")
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .json(&json!({
@@ -1501,6 +1502,7 @@ async fn gh_get_json(state: &AppState, url: String) -> Option<Value> {
     reqwest::Client::new()
         .get(&url)
         .bearer_auth(&state.config.github_dispatch_token)
+        .header("User-Agent", "novaclip-vps-dispatch")
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .timeout(std::time::Duration::from_secs(30))
