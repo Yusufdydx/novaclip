@@ -104,6 +104,165 @@ function SourceQualityChecker({ url, quality, onUse }: { url: string; quality: s
   );
 }
 
+
+type MomentChatMsg = { role: string; text: string; ts?: string; proposal?: any };
+
+// Conversational fixer for ONE evidence moment: chat with the AI about why
+// it picked (or missed) a moment, see its proposal, and Apply it — which
+// re-runs ONLY this bracket's match with the approved span as authoritative
+// correction. Thread is stored server-side per bracket (matches_json.chat).
+function MomentChat({ jobId, instructionIndex, initialChat, sentences, planning, onApplied, defaultOpen }: {
+  jobId: string | null;
+  instructionIndex: number;
+  initialChat?: MomentChatMsg[];
+  sentences?: any[];
+  planning?: boolean;
+  onApplied?: () => void;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  const [messages, setMessages] = useState<MomentChatMsg[]>(initialChat || []);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  // Keep thread in sync when polling refreshes the plan (e.g. after Apply).
+  const chatLen = (initialChat || []).length;
+  useEffect(() => {
+    setMessages((prev) => ((initialChat || []).length >= prev.length ? (initialChat || []) : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatLen]);
+  useEffect(() => {
+    if (open && listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+  }, [messages, open, busy]);
+
+  if (!jobId) return null;
+  const sentenceTime = (idx: number) => {
+    const s = (sentences || []).find((x: any) => x.index === idx);
+    return typeof s?.start === "number" ? fmtMmSs(s.start) : null;
+  };
+  const lastProposalMsg = [...messages].reverse().find((m) => m.role === "assistant" && m.proposal && typeof m.proposal === "object");
+
+  const send = async () => {
+    const text = input.trim();
+    if (!text || busy || planning) return;
+    setInput("");
+    setBusy(true);
+    setMessages((prev) => [...prev, { role: "user", text }]);
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/moments/${instructionIndex}/chat`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Chat failed (HTTP ${r.status})`);
+      if (Array.isArray(d.chat)) setMessages(d.chat);
+    } catch (e: any) {
+      toast.error(e.message || "Chat failed");
+      setMessages((prev) => prev.slice(0, -1));
+      setInput(text);
+    } finally { setBusy(false); }
+  };
+
+  const apply = async (proposal?: any) => {
+    setApplying(true);
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/moments/${instructionIndex}/apply-proposal`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(proposal ? { proposal } : {}),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Apply failed (HTTP ${r.status})`);
+      toast.success("Proposal applied — re-planning this moment only (matched moments are kept)");
+      onApplied?.();
+    } catch (e: any) {
+      toast.error(e.message || "Apply failed");
+    } finally { setApplying(false); }
+  };
+
+  const proposalCard = (pr: any) => {
+    if (!pr || typeof pr !== "object") return null;
+    const t0 = sentenceTime(pr.start_sentence);
+    const t1 = sentenceTime(pr.end_sentence);
+    return (
+      <div style={{ marginTop: "0.45rem", background: "rgba(34,211,238,0.10)", border: "1px solid rgba(34,211,238,0.4)", borderRadius: "8px", padding: "0.55rem 0.65rem" }}>
+        <div style={{ fontSize: "0.74rem", fontWeight: 800, color: "#22d3ee" }}>
+          AI proposal: sentences {pr.start_sentence}–{pr.end_sentence}{t0 ? ` · ~${t0}–${t1 || t0}` : ""} · confidence {Math.round((pr.confidence ?? 0) * 100)}%
+        </div>
+        {pr.matched_text && <div style={{ fontSize: "0.76rem", color: "#ddd", marginTop: "0.25rem" }}>“{String(pr.matched_text).slice(0, 220)}”</div>}
+        {pr.reasoning && <div style={{ fontSize: "0.72rem", color: "#9db3c8", marginTop: "0.25rem" }}>{String(pr.reasoning).slice(0, 300)}</div>}
+        <button type="button" className="btn btn-sm btn-primary" disabled={applying || !!planning} onClick={() => void apply(pr)} style={{ marginTop: "0.45rem", background: "#22d3ee", color: "#000", fontWeight: 800 }}>
+          {applying ? "Applying…" : "Apply this moment"}
+        </button>
+      </div>
+    );
+  };
+
+  if (!open) {
+    return (
+      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(true)} style={{ color: "#22d3ee", fontWeight: 700 }} data-testid={`moment-chat-open-${instructionIndex}`}>
+        Chat with AI about this moment{messages.length ? ` (${messages.length})` : ""}
+      </button>
+    );
+  }
+
+  return (
+    <div style={{ marginTop: "0.5rem", background: "#0c0c0f", border: "1px solid rgba(34,211,238,0.35)", borderRadius: "10px", padding: "0.65rem 0.7rem" }} data-testid={`moment-chat-${instructionIndex}`}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem" }}>
+        <span style={{ fontSize: "0.78rem", color: "#fff", fontWeight: 700 }}>Chat with the AI about this moment</span>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(false)} style={{ color: "#888", fontSize: "0.72rem" }}>Hide</button>
+      </div>
+      <div style={{ fontSize: "0.72rem", color: "#888", marginTop: "0.2rem" }}>
+        Tell it what you actually said / where the moment is (wording, approximate timestamp, what the current match gets wrong). It will reply and may propose a corrected span — Apply re-runs only this moment.
+      </div>
+      <div ref={listRef} style={{ marginTop: "0.55rem", display: "flex", flexDirection: "column", gap: "0.45rem", maxHeight: "280px", overflowY: "auto", paddingRight: "0.2rem" }}>
+        {messages.length === 0 && <div style={{ fontSize: "0.76rem", color: "#777" }}>No messages yet — say what the right moment sounds like.</div>}
+        {messages.map((m, i) => (
+          <div key={i} style={{ alignSelf: m.role === "user" ? "flex-end" : "flex-start", maxWidth: "92%" }}>
+            <div style={{
+              background: m.role === "user" ? "rgba(34,211,238,0.18)" : "#16161c",
+              border: `1px solid ${m.role === "user" ? "rgba(34,211,238,0.45)" : "rgba(255,255,255,0.12)"}`,
+              borderRadius: "10px", padding: "0.5rem 0.65rem", fontSize: "0.78rem", color: "#e6e6e6", lineHeight: 1.45, whiteSpace: "pre-wrap",
+            }}>
+              <b style={{ color: m.role === "user" ? "#22d3ee" : "#fbbf24", fontSize: "0.68rem", display: "block", marginBottom: "0.15rem" }}>{m.role === "user" ? "You" : "AI"}</b>
+              {m.text}
+              {m.role === "assistant" && proposalCard(m.proposal)}
+            </div>
+          </div>
+        ))}
+        {busy && <div style={{ fontSize: "0.76rem", color: "#9db3c8" }}>AI is thinking…</div>}
+      </div>
+      {planning && <div style={{ fontSize: "0.74rem", color: "#fbbf24", marginTop: "0.45rem" }}>Planning is running — chat resumes when it finishes.</div>}
+      <div style={{ display: "flex", gap: "0.45rem", marginTop: "0.55rem", alignItems: "flex-end" }}>
+        <textarea
+          className="input" rows={2} value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
+          placeholder="e.g. The right moment is at about 12:40 — he says joining alone is not enough. The current pick is the intro pricing bit."
+          disabled={busy || !!planning}
+          style={{ flex: 1, fontSize: "0.8rem" }}
+          data-testid={`moment-chat-input-${instructionIndex}`}
+        />
+        <button type="button" className="btn btn-sm btn-primary" disabled={busy || !!planning || !input.trim()} onClick={() => void send()} style={{ background: "#22d3ee", color: "#000", fontWeight: 800 }} data-testid={`moment-chat-send-${instructionIndex}`}>
+          {busy ? "Sending…" : "Send"}
+        </button>
+      </div>
+      {lastProposalMsg && !planning && (
+        <div style={{ marginTop: "0.45rem" }}>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={applying} onClick={() => void apply()} style={{ color: "#22d3ee", fontWeight: 700, fontSize: "0.74rem" }}>
+            Apply latest AI proposal
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function fmtMmSs(secs: number): string {
+  const t = Math.max(0, Math.round(secs || 0));
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+}
+
 export default function Narrate() {
   const navigate = useNavigate();
   const [clips, setClips] = useState<LibraryClip[]>([]);
@@ -257,8 +416,6 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
     }, 2000);
     return () => clearInterval(iv);
   }, [exportPop?.exportId, exportPop?.done, dJobId]);
-  const [dCorrections, setDCorrections] = useState<Record<number, string>>({});
-  const [dCorrBusy, setDCorrBusy] = useState<Record<number, boolean>>({});
 
   const moveClip = (idx: number, dir: -1 | 1) => {
     setClips((prev) => {
@@ -612,30 +769,11 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
     setDBusy("");
   };
 
-  const submitCorrection = async (instructionIndex: number) => {
-    const text = (dCorrections[instructionIndex] || "").trim();
-    if (!dJobId || !text) { toast.error("Paste the correction first — e.g. the correct wording the speaker used"); return; }
-    setDCorrBusy((p) => ({ ...p, [instructionIndex]: true }));
+  const handleMomentApplied = () => {
     setDPlanning(true);
-    setDPlan((p: any) => (p ? { ...p, provider_error: null, task_status: "processing", progress_message: "Retrying this moment with your correction…" } : p));
-    try {
-      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${dJobId}/correction`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instruction_index: instructionIndex, text }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || `Correction failed (HTTP ${r.status})`);
-      toast.success("Correction saved — retrying that moment only (matched moments are kept)");
-      setDRunSeq((s) => s + 1);
-      await fetchDirectPlan(dJobId).catch(() => {});
-    } catch (e: any) {
-      toast.error(e.message || "Correction failed");
-      setDPlanning(false);
-      setDCorrBusy((p) => ({ ...p, [instructionIndex]: false }));
-      await fetchDirectPlan(dJobId).catch(() => {});
-    }
-    // success: busy flag stays until polling reaches a terminal state (cleared there)
+    setDPlan((p: any) => (p ? { ...p, provider_error: null, task_status: "processing", progress_message: "Re-planning this moment with the approved proposal…" } : p));
+    setDRunSeq((s2: number) => s2 + 1);
+    if (dJobId) fetchDirectPlan(dJobId).catch(() => {});
   };
 
   const totalEst = useMemo(() => {
@@ -977,27 +1115,25 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
           {Array.isArray(dPlan?.defects) && dPlan.defects.length > 0 && (!dPlanning || dPlan.defects.some((d: any) => d.code === "MATCH_NOT_FOUND")) && (
             <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
               <label style={{ ...labelStyle, color: "#ef4444" }}>Fix your recording ({dPlan.defects.filter((d: any) => d.blocking).length} blocking)</label>
-              {dPlan.provider_error && <div style={{ fontSize: "0.75rem", color: "#fbbf24", marginBottom: "0.5rem" }}>Latest run failed above — defects below are from the previous run. The correction box still applies.</div>}
-              {dPlanning && <div style={{ fontSize: "0.75rem", color: "#aaa", marginBottom: "0.5rem" }}>Retrying with your correction… spinner follows the worker's live progress above.</div>}
+              {dPlan.provider_error && <div style={{ fontSize: "0.75rem", color: "#fbbf24", marginBottom: "0.5rem" }}>Latest run failed above — defects below are from the previous run. The moment chat below still applies.</div>}
+              {dPlanning && <div style={{ fontSize: "0.75rem", color: "#aaa", marginBottom: "0.5rem" }}>Re-planning — spinner follows the worker's live progress above.</div>}
               {dPlan.defects.map((d: any, i: number) => (
                 <div key={i} style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "8px", padding: "0.5rem 0.7rem", marginBottom: "0.4rem", fontSize: "0.8rem", color: "#ddd" }}>
                   <b style={{ color: "#ef4444" }}>{d.code}</b> — {d.message}
                   {d.say_exactly && <div style={{ marginTop: "0.25rem", color: "#fbbf24" }}>Say exactly: “{d.say_exactly}” at that point, then re-upload / retry.</div>}
                   {(d.code === "MATCH_NOT_FOUND") && (() => {
                     const mIdx = typeof d.instruction_index === "number" ? d.instruction_index : Math.max(0, (parseInt(String(d.message || "").match(/instruction (\d+)/)?.[1] || "1", 10) - 1));
-                    const busy = !!dCorrBusy[mIdx] || dPlanning;
+                    const chat = (Array.isArray(dPlan.matches) ? dPlan.matches.find((m: any) => m.instruction_index === mIdx)?.chat : undefined) || [];
                     return (
-                      <div style={{ marginTop: "0.5rem", background: "#0c0c0f", border: "1px solid rgba(255,255,255,0.12)", borderRadius: "8px", padding: "0.6rem 0.7rem" }}>
-                        <label style={{ fontSize: "0.78rem", color: "#fff", fontWeight: 700 }}>AI couldn't find this moment — tell it the correct wording (transcript mishearings included)</label>
-                        <textarea className="input" rows={2} value={dCorrections[mIdx] || ""} onChange={(e) => setDCorrections((p) => ({ ...p, [mIdx]: e.target.value }))} placeholder={'e.g. Transcript wrote "grown academy" — speaker actually says "GR Academy". The moment is where he says joining it is not enough.'} style={{ width: "100%", fontSize: "0.8rem", marginTop: "0.4rem" }} />
-                        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginTop: "0.45rem", flexWrap: "wrap" }}>
-                          <button type="button" className="btn btn-sm btn-primary" disabled={busy || !(dCorrections[mIdx] || "").trim()} onClick={() => submitCorrection(mIdx)} style={{ background: "#22d3ee", color: "#000", fontWeight: 800, display: "inline-flex", alignItems: "center", gap: "0.4rem" }}>
-                            {busy && <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2, borderColor: "#000", borderTopColor: "transparent" }} />}
-                            {busy ? "Retrying this moment…" : "Retry this moment with my correction"}
-                          </button>
-                          <span style={{ fontSize: "0.72rem", color: "#888" }}>Only this moment re-runs — matched ones are kept. Timestamps never change.</span>
-                        </div>
-                      </div>
+                      <MomentChat
+                        jobId={dJobId}
+                        instructionIndex={mIdx}
+                        initialChat={chat}
+                        sentences={dPlan.source_sentences || []}
+                        planning={!!dPlanning}
+                        onApplied={handleMomentApplied}
+                        defaultOpen
+                      />
                     );
                   })()}
                 </div>
@@ -1054,6 +1190,14 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                           </label>
                         )}
                       </div>
+                      <MomentChat
+                        jobId={dJobId}
+                        instructionIndex={s.instruction_index}
+                        initialChat={(Array.isArray(dPlan.matches) ? dPlan.matches.find((m: any) => m.instruction_index === s.instruction_index)?.chat : undefined) || []}
+                        sentences={dPlan.source_sentences || []}
+                        planning={!!dPlanning}
+                        onApplied={handleMomentApplied}
+                      />
                     </div>
                   );
                 })}

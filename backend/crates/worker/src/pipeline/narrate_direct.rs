@@ -1320,7 +1320,7 @@ instruction_index: None,
                     if en - st < 1.5 { flags.push("LOW_CONFIDENCE_MATCH".to_string()); }
                     evidence_ranges.push((st, en));
                     iv.evidence = Some((ss, es, st, en, hard, conf, matched.clone()));
-                    match_notes.push(json!({"instruction_index": ii, "start_sentence": ss, "end_sentence": es, "source_start": st, "source_end": en, "confidence": conf, "matched_text": matched, "flags": flags, "suggested": best_was_suggested, "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
+                    match_notes.push(json!({"instruction_index": ii, "start_sentence": ss, "end_sentence": es, "source_start": st, "source_end": en, "confidence": conf, "matched_text": matched, "reasoning": v["reasoning"].as_str().unwrap_or_default(), "instruction_text": iv.instr_text.clone(), "flags": flags, "suggested": best_was_suggested, "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
                 }
                 None => {
                     defects.push(Defect {
@@ -1331,7 +1331,7 @@ instruction_index: Some(ii),
                         message: format!("No confident source moment matched instruction {}: \"{}\"", ii + 1, truncate(&iv.instr_text, 120)),
                         say_exactly: None,
                     });
-                    match_notes.push(json!({"instruction_index": ii, "found": false, "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
+                    match_notes.push(json!({"instruction_index": ii, "found": false, "instruction_text": iv.instr_text.clone(), "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
                 }
             }
             // checkpoint this bracket immediately (resume skips AI for it)

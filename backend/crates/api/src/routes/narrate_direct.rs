@@ -17,6 +17,8 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/edl", patch(patch_edl))
         .route("/narrate-direct/jobs/{id}/render", post(render_job))
         .route("/narrate-direct/jobs/{id}/correction", post(submit_correction))
+        .route("/narrate-direct/jobs/{id}/moments/{idx}/chat", post(moment_chat))
+        .route("/narrate-direct/jobs/{id}/moments/{idx}/apply-proposal", post(apply_moment_proposal))
         .route("/narrate-direct/jobs/{id}/frame", get(evidence_frame))
         .route("/narrate-direct/jobs/{id}/segment-bundle", get(segment_bundle))
         .route("/narrate-direct/jobs/{id}/job-bundle", get(job_bundle))
@@ -404,6 +406,285 @@ async fn submit_correction(
     state.job_tx.send(uid).await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;
     Ok(Json(json!({"task_id": id, "message": "Correction saved; planning re-queued"})))
+}
+
+
+// ---------- Moment chat: conversational fix for one evidence bracket ----------
+
+async fn gemini_json_chat(
+    state: &AppState,
+    system: &str,
+    user: String,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let key = std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty())
+        .or_else(|| if state.config.gemini_api_key.trim().is_empty() { None } else { Some(state.config.gemini_api_key.clone()) })
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Gemini API key required"}))))?;
+    let model = std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.1-flash-lite".into());
+    let body = json!({
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048, "responseMimeType": "application/json"}
+    });
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent", model);
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .header("x-goog-api-key", &key)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(90))
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", e)}))))?;
+    let text = resp.text().await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini read error: {}", e)}))))?;
+    let parsed: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+    if let Some(err) = parsed.get("error") {
+        return Err((StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Gemini error: {}", err)}))));
+    }
+    let content = parsed.pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()).unwrap_or("")
+        .trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim().to_string();
+    serde_json::from_str(&content)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Parse error: {} — raw: {}", e, content.chars().take(300).collect::<String>())}))))
+}
+
+fn fmt_mmss(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn moment_entry_mut<'a>(matches: &'a mut Vec<Value>, idx: usize) -> &'a mut Value {
+    if let Some(pos) = matches.iter().position(|m| m["instruction_index"].as_u64() == Some(idx as u64)) {
+        return &mut matches[pos];
+    }
+    matches.push(json!({"instruction_index": idx, "chat": []}));
+    matches.last_mut().unwrap()
+}
+
+async fn save_matches(state: &AppState, id: &str, matches: &Vec<Value>) -> Result<(), (StatusCode, Json<Value>)> {
+    sqlx::query("UPDATE narrate_direct_plans SET matches_json=?, updated_at=datetime('now') WHERE task_id=?")
+        .bind(serde_json::to_string(matches).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    Ok(())
+}
+
+async fn requeue_planning(state: &AppState, id: &str, message: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    sqlx::query("UPDATE narrate_direct_plans SET status='planning', provider_error_json=NULL, updated_at=datetime('now') WHERE task_id=?")
+        .bind(id).execute(&state.db).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    sqlx::query("UPDATE tasks SET status='queued', progress=0, progress_message=?, cancel_requested=0, error_message=NULL, completed_at=NULL, updated_at=datetime('now') WHERE id=?")
+        .bind(message).bind(id).execute(&state.db).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let uid: Uuid = id.parse().map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid task id"}))))?;
+    state.job_tx.send(uid).await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Worker not available"}))))?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct MomentChatRequest { message: String }
+
+async fn moment_chat(
+    State(state): State<AppState>,
+    Path((id, idx_raw)): Path<(String, String)>,
+    Json(req): Json<MomentChatRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let idx: usize = idx_raw.parse().map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid moment index"}))))?;
+    let message = req.message.trim().to_string();
+    if message.is_empty() || message.chars().count() > 2000 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Message must be 1-2000 characters"}))));
+    }
+    let (_st, _sp, _vp, sentences_raw, _sa, _seg, defects_raw, matches_raw, edl_raw, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let sentences: Vec<Value> = parse_json(&sentences_raw).as_array().cloned().unwrap_or_default();
+    if sentences.is_empty() {
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "Source transcript not available yet — run planning first"}))));
+    }
+    let mut matches: Vec<Value> = matches_raw.as_deref().and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()).unwrap_or_default();
+    let defects: Vec<Value> = parse_json(&defects_raw).as_array().cloned().unwrap_or_default();
+    let edl = parse_json(&edl_raw);
+
+    // Instruction text for this bracket (best available source).
+    let entry_snapshot = matches.iter().find(|m| m["instruction_index"].as_u64() == Some(idx as u64)).cloned().unwrap_or(json!({}));
+    let mut instruction_text = entry_snapshot["instruction_text"].as_str().unwrap_or("").to_string();
+    if instruction_text.is_empty() {
+        if let Some(segs) = edl["segments"].as_array() {
+            for seg in segs {
+                if seg["instruction_index"].as_u64() == Some(idx as u64) {
+                    instruction_text = seg["instruction_text"].as_str().unwrap_or("").to_string();
+                    break;
+                }
+            }
+        }
+    }
+    if instruction_text.is_empty() {
+        for d in &defects {
+            if d["instruction_index"].as_u64() == Some(idx as u64) {
+                let msg = d["message"].as_str().unwrap_or("");
+                if let Some(q1) = msg.find('"') {
+                    if let Some(q2) = msg[q1 + 1..].find('"') {
+                        instruction_text = msg[q1 + 1..q1 + 1 + q2].to_string();
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let cur_matched = entry_snapshot["matched_text"].as_str().unwrap_or("");
+    let cur_ss = entry_snapshot["start_sentence"].as_u64();
+    let cur_es = entry_snapshot["end_sentence"].as_u64();
+    let cur_conf = entry_snapshot["confidence"].as_f64();
+    let cur_reasoning = entry_snapshot["reasoning"].as_str().unwrap_or("");
+    let last_proposal = entry_snapshot["chat"].as_array()
+        .and_then(|c| c.iter().rev().find(|m| m["proposal"].is_object()))
+        .and_then(|m| m["proposal"].clone());
+
+    // Transcript window: around the current match (or last proposal), else
+    // the sentences most overlapping the instruction wording.
+    let win_center: Option<usize> = cur_ss.map(|v| v as usize).or_else(|| last_proposal.as_ref().and_then(|p| p["start_sentence"].as_u64()).map(|v| v as usize));
+    let window: Vec<&Value> = match win_center {
+        Some(c) => sentences.iter().filter(|s| {
+            let i = s["index"].as_u64().unwrap_or(0) as usize;
+            i + 12 >= c && i <= c.saturating_add(40)
+        }).collect(),
+        None => {
+            let words: Vec<String> = instruction_text.to_lowercase().split(|ch: char| !ch.is_alphanumeric())
+                .filter(|w| w.len() > 3).map(|w| w.to_string()).collect();
+            let mut scored: Vec<(usize, &Value)> = sentences.iter().filter_map(|s| {
+                let i = s["index"].as_u64().unwrap_or(0) as usize;
+                let text = s["text"].as_str().unwrap_or("").to_lowercase();
+                let score = words.iter().filter(|w| text.contains(w.as_str())).count();
+                if score > 0 { Some((score, s)) } else { None }
+            }).collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1["index"].as_u64().unwrap_or(0).cmp(&b.1["index"].as_u64().unwrap_or(0))));
+            scored.truncate(30);
+            scored.sort_by_key(|(_, s)| s["index"].as_u64().unwrap_or(0));
+            scored.into_iter().map(|(_, s)| s).collect()
+        }
+    };
+    let listing: Vec<String> = window.iter().map(|s| {
+        format!("[{}] {} {}", s["index"].as_u64().unwrap_or(0), fmt_mmss(s["start"].as_f64().unwrap_or(0.0)), s["text"].as_str().unwrap_or(""))
+    }).collect();
+
+    let history: Vec<Value> = entry_snapshot["chat"].as_array().cloned().unwrap_or_default().iter().rev().take(12).rev().cloned().collect();
+    let history_text: Vec<String> = history.iter().map(|m| {
+        format!("{}: {}", m["role"].as_str().unwrap_or("user"), m["text"].as_str().unwrap_or(""))
+    }).collect();
+
+    let system = "You help fix ONE moment of a narrated video edit. The user speaks instructions between 'clip clip clip' markers; for each instruction the system must find the exact source-video moment it describes. You are chatting with the user about THIS one moment. Reply with ONLY JSON: {\"reply\": string, \"proposal\": null | {\"found\": bool, \"start_sentence\": int, \"end_sentence\": int, \"confidence\": 0..1, \"matched_text\": string, \"reasoning\": string}}. Sentence indices MUST come from the transcript list given. matched_text MUST copy the cited sentences VERBATIM, shortest span (at most ~240 chars), never whole long sentences. The transcript may mishear names/words — trust the user's corrections about the real wording. If the right span is in the list, propose it (found=true). If it is not in the list (list is a window, not the whole transcript), set proposal=null and in reply say what you need (e.g. an approximate timestamp or the exact words spoken) and where you would look next. Keep reply short and concrete: explain what is wrong with the current match, if anything.";
+    let user = format!(
+        "INSTRUCTION (what the user said):\n{}\n\nCURRENT MATCH: {}\nstart_sentence: {:?}, end_sentence: {:?}, confidence: {:?}, reasoning: {}\n\nLAST PROPOSAL IN CHAT: {}\n\nCHAT SO FAR:\n{}\n\nUSER MESSAGE:\n{}\n\nTRANSCRIPT WINDOW (partial — sentences near the current match or best keyword hits):\n{}",
+        instruction_text,
+        if cur_matched.is_empty() { "none (moment not found yet)".to_string() } else { format!("\"{}\"", cur_matched) },
+        cur_ss, cur_es, cur_conf, cur_reasoning,
+        last_proposal.as_ref().map(|p| p.to_string()).unwrap_or_else(|| "null".to_string()),
+        if history_text.is_empty() { "(none)".to_string() } else { history_text.join("\n") },
+        message,
+        listing.join("\n")
+    );
+    let v = gemini_json_chat(&state, system, user).await?;
+    let reply = v["reply"].as_str().unwrap_or("").trim().to_string();
+    let reply = if reply.is_empty() { "(no reply)".to_string() } else { reply };
+
+    // Validate any proposal against the sentence index space.
+    let mut proposal: Value = json!(null);
+    if let Some(p) = v["proposal"].as_object() {
+        let ss = p["start_sentence"].as_u64();
+        let es = p["end_sentence"].as_u64();
+        let max_idx = sentences.iter().map(|s| s["index"].as_u64().unwrap_or(0)).max().unwrap_or(0);
+        if let (Some(ss), Some(es)) = (ss, es) {
+            if ss <= es && es <= max_idx {
+                let mut matched_text = p["matched_text"].as_str().unwrap_or("").trim().to_string();
+                if matched_text.is_empty() || matched_text.chars().count() > 400 {
+                    matched_text = sentences.iter()
+                        .filter(|s| { let i = s["index"].as_u64().unwrap_or(0); i >= ss && i <= es })
+                        .map(|s| s["text"].as_str().unwrap_or(""))
+                        .collect::<Vec<_>>().join(" ");
+                    if matched_text.chars().count() > 400 { matched_text = matched_text.chars().take(400).collect(); }
+                }
+                proposal = json!({
+                    "found": p["found"].as_bool().unwrap_or(true),
+                    "start_sentence": ss, "end_sentence": es,
+                    "confidence": p["confidence"].as_f64().unwrap_or(0.0),
+                    "matched_text": matched_text,
+                    "reasoning": p["reasoning"].as_str().unwrap_or(""),
+                });
+            }
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let entry = moment_entry_mut(&mut matches, idx);
+    if entry["chat"].as_array().is_none() { entry["chat"] = json!([]); }
+    if let Some(arr) = entry["chat"].as_array_mut() {
+        arr.push(json!({"role": "user", "text": message.clone(), "ts": now}));
+        arr.push(json!({"role": "assistant", "text": reply.clone(), "proposal": proposal.clone(), "ts": now}));
+    }
+    let chat_out = entry["chat"].clone();
+    save_matches(&state, &id, &matches).await?;
+    Ok(Json(json!({"chat": chat_out, "proposal": proposal, "reply": reply, "instruction_index": idx})))
+}
+
+#[derive(Deserialize)]
+struct ApplyProposalRequest {
+    proposal: Option<Value>,
+}
+
+async fn apply_moment_proposal(
+    State(state): State<AppState>,
+    Path((id, idx_raw)): Path<(String, String)>,
+    Json(req): Json<ApplyProposalRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let idx: usize = idx_raw.parse().map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid moment index"}))))?;
+    let (_st, _sp, _vp, sentences_raw, _sa, _seg, _def, matches_raw, _edl, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let sentences: Vec<Value> = parse_json(&sentences_raw).as_array().cloned().unwrap_or_default();
+    let max_idx = sentences.iter().map(|s| s["index"].as_u64().unwrap_or(0)).max().unwrap_or(0);
+    let mut matches: Vec<Value> = matches_raw.as_deref().and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()).unwrap_or_default();
+    let entry_snapshot = matches.iter().find(|m| m["instruction_index"].as_u64() == Some(idx as u64)).cloned().unwrap_or(json!({}));
+    let proposal: Value = match req.proposal.clone() {
+        Some(p) => p,
+        None => entry_snapshot["chat"].as_array()
+            .and_then(|c| c.iter().rev().find(|m| m["proposal"].is_object()))
+            .and_then(|m| m["proposal"].clone())
+            .unwrap_or(json!(null)),
+    };
+    let ss = proposal["start_sentence"].as_u64();
+    let es = proposal["end_sentence"].as_u64();
+    let (ss, es) = match (ss, es) {
+        (Some(a), Some(b)) if a <= b && b <= max_idx => (a, b),
+        _ => return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "No valid proposal to apply — chat with the AI first so it proposes a moment, or pass a proposal with start/end sentences"})))),
+    };
+    let mut matched_text = proposal["matched_text"].as_str().unwrap_or("").trim().to_string();
+    if matched_text.is_empty() {
+        matched_text = sentences.iter()
+            .filter(|s| { let i = s["index"].as_u64().unwrap_or(0); i >= ss && i <= es })
+            .map(|s| s["text"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>().join(" ");
+    }
+    let last_user = entry_snapshot["chat"].as_array()
+        .and_then(|c| c.iter().rev().find(|m| m["role"].as_str() == Some("user")))
+        .and_then(|m| m["text"].as_str()).unwrap_or("");
+    let correction = format!(
+        "USER-APPROVED MOMENT from chat (authoritative): use source sentences {}..={} — \"{}\".{}",
+        ss, es, matched_text,
+        if last_user.is_empty() { String::new() } else { format!(" User's guidance: {}", last_user) }
+    );
+    let entry = moment_entry_mut(&mut matches, idx);
+    let chat_keep = entry["chat"].clone();
+    let keep: Vec<(&str, Value)> = [
+        ("instruction_index", json!(idx)),
+        ("chat", chat_keep),
+        ("user_correction", json!(correction)),
+    ].to_vec();
+    *entry = json!({});
+    for (k2, v2) in keep { entry[k2] = v2; }
+    // Clearing source_start/start_sentence/etc. makes the planner re-run
+    // Call B for THIS bracket only, with the approved span as authoritative
+    // correction. Matched brackets keep their checkpoints untouched.
+    save_matches(&state, &id, &matches).await?;
+    requeue_planning(&state, &id, "Re-planning this moment with the approved proposal…").await?;
+    Ok(Json(json!({"ok": true, "instruction_index": idx, "applied": {"start_sentence": ss, "end_sentence": es, "matched_text": matched_text}})))
 }
 
 /// One JPEG frame from the retained SOURCE video at fraction t through an
