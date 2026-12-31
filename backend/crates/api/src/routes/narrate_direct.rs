@@ -281,7 +281,10 @@ async fn patch_edl(
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "edl.segments array is required"}))));
     }
     // validate evidence ranges are sane (whole sentences live worker-side;
-    // here we only enforce ordering + the 20s cap on stored ranges)
+    // here we only enforce ordering + the cap on stored ranges). The actual
+    // cut stays at 20s (worker + frontend); validation allows 21s as FLOAT
+    // TOLERANCE only — the frontend recomputes ends as `start + 20`, which
+    // in f64 can be 20.000000000000004s and must not false-reject the save.
     if let Some(segs) = req.edl["segments"].as_array() {
         for seg in segs {
             if seg["type"] == "evidence" {
@@ -290,7 +293,7 @@ async fn patch_edl(
                 if en <= st {
                     return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "evidence segment end must be after start"}))));
                 }
-                if en - st > 20.0 {
+                if en - st > 21.0 {
                     return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "evidence segment exceeds the 20s cap"}))));
                 }
             }
