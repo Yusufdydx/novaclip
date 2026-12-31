@@ -1,11 +1,350 @@
-error[E0308]: mismatched types
-    --> crates/api/src/routes/design.rs:1475:15
+    |
+720 |     let mut flush = |phrase: &mut Vec<String>, lines: &mut Vec<String>, start: f64, end: f64| {
+    |         ----^^^^^
+    |         |
+    |         help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `result`
+   --> crates/api/src/routes/tasks.rs:783:42
+    |
+783 |     fn header(&mut self, campaign: &str, result: &Value) {
+    |                                          ^^^^^^ help: if this is intentional, prefix it with an underscore: `_result`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `state`
+    --> crates/api/src/routes/tasks.rs:1503:11
      |
-1475 |           .json(json!({
-     |  __________----_^
-     | |          |
-     | |          arguments to this method are incorrect
-1476 | |             "ref": "main",
-1477 | |             "inputs": {"job_id": id, "api_base": api_base, "ref": "diet"},
---
-error: could not compile `novaclip-api` (bin "novaclip-api") due to 1 previous error; 5 warnings emitted
+1503 |     State(state): State<AppState>,
+     |           ^^^^^ help: if this is intentional, prefix it with an underscore: `_state`
+
+warning: unused variable: `provider`
+    --> crates/api/src/routes/tasks.rs:1992:9
+     |
+1992 |     let provider = req.llm_provider.unwrap_or_else(|| "gemini-3.1-flash-lite".into());
+     |         ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_provider`
+
+warning: multiple fields are never read
+  --> crates/api/src/config.rs:15:9
+   |
+ 5 | pub struct Config {
+   |            ------ fields in this struct
+...
+15 |     pub pixabay_api_key: Option<String>,
+   |         ^^^^^^^^^^^^^^^
+16 |     pub spaces_endpoint: Option<String>,
+   |         ^^^^^^^^^^^^^^^
+17 |     pub spaces_key: Option<String>,
+   |         ^^^^^^^^^^
+18 |     pub spaces_secret: Option<String>,
+   |         ^^^^^^^^^^^^^
+19 |     pub spaces_bucket: Option<String>,
+   |         ^^^^^^^^^^^^^
+20 |     pub spaces_public_url: Option<String>,
+   |         ^^^^^^^^^^^^^^^^^
+21 |     pub max_concurrent_jobs: usize,
+   |         ^^^^^^^^^^^^^^^^^^^
+22 |     pub job_timeout_seconds: u64,
+   |         ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `Config` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `auto_vertical_reframe` is never read
+   --> crates/api/src/routes/tasks.rs:302:5
+    |
+277 | struct CreateTaskRequest {
+    |        ----------------- field in this struct
+...
+302 |     auto_vertical_reframe: Option<bool>,
+    |     ^^^^^^^^^^^^^^^^^^^^^
+
+warning: field `filtered_words` is never read
+    --> crates/api/src/routes/tasks.rs:1674:5
+     |
+1664 | struct ApplySettingsRequest {
+     |        -------------------- field in this struct
+...
+1674 |     filtered_words: Option<Vec<String>>,
+     |     ^^^^^^^^^^^^^^
+
+warning: struct `AiEditResponse` is never constructed
+  --> crates/api/src/routes/ai_edit.rs:47:8
+   |
+47 | struct AiEditResponse {
+   |        ^^^^^^^^^^^^^^
+
+warning: `novaclip-api` (bin "novaclip-api") generated 9 warnings (run `cargo fix --bin "novaclip-api" -p novaclip-api` to apply 5 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 42.67s
+   Compiling futures-core v0.3.34
+   Compiling libc v0.2.192
+   Compiling pin-project-lite v0.2.19
+   Compiling cfg-if v1.0.5
+   Compiling cc v1.16.0
+   Compiling zerofrom v0.1.8
+   Compiling stable_deref_trait v1.2.1
+   Compiling yoke v0.8.4
+   Compiling bytes v1.12.2
+   Compiling zerovec v0.11.9
+   Compiling tinystr v0.8.5
+   Compiling litemap v0.8.3
+   Compiling writeable v0.6.4
+   Compiling utf_types v1.0.0
+   Compiling icu_locale_core v2.4.0
+   Compiling mio v1.2.6
+   Compiling socket2 v0.6.7
+   Compiling utf8_iter v1.1.0
+   Compiling potential_utf v0.1.6
+   Compiling zerotrie v0.2.5
+   Compiling icu_collections v2.4.0
+   Compiling itoa v1.0.19
+   Compiling icu_provider v2.4.0
+   Compiling memchr v2.8.4
+   Compiling icu_normalizer_data v2.4.0
+   Compiling futures-task v0.3.34
+   Compiling futures-io v0.3.34
+   Compiling scopeguard v1.2.0
+   Compiling icu_properties_data v2.4.0
+   Compiling smallvec v1.16.7
+   Compiling futures-sink v0.3.34
+   Compiling serde_core v1.0.230
+   Compiling icu_properties v2.4.0
+   Compiling errno v0.3.15
+   Compiling percent-encoding v2.3.2
+   Compiling equivalent v1.0.3
+   Compiling typenum v1.20.1
+   Compiling signal-hook-registry v1.4.9
+   Compiling lock_api v0.4.14
+   Compiling tokio v1.55.1
+   Compiling generic-array v0.14.7
+   Compiling slab v0.4.12
+   Compiling hashbrown v0.17.2
+   Compiling log v0.4.35
+   Compiling zeroize v1.9.2
+   Compiling rustls-pki-types v1.16.0
+   Compiling indexmap v2.15.0
+   Compiling form_urlencoded v1.2.3
+   Compiling futures-channel v0.3.34
+   Compiling ring v0.17.14
+   Compiling serde v1.0.230
+   Compiling num-traits v0.2.19
+   Compiling block-buffer v0.10.4
+   Compiling tracing-core v0.1.37
+   Compiling futures-util v0.3.34
+   Compiling getrandom v0.2.17
+   Compiling untrusted v0.9.0
+   Compiling once_cell v1.19.0
+   Compiling zmij v1.0.23
+   Compiling tracing v0.1.45
+   Compiling foldhash v0.1.5
+   Compiling iana-time-zone v0.1.65
+   Compiling allocator-api2 v0.2.22
+   Compiling cpufeatures v0.2.17
+   Compiling hashbrown v0.15.5
+   Compiling rustls v0.23.49
+   Compiling serde_json v1.0.158
+   Compiling crossbeam-utils v0.8.23
+   Compiling icu_normalizer v2.4.0
+   Compiling rustls-webpki v0.103.17
+   Compiling webpki-roots v1.0.12
+   Compiling openssl-sys v0.9.119
+   Compiling subtle v2.6.1
+   Compiling crc-catalog v2.5.0
+   Compiling parking v2.2.1
+   Compiling crc v3.4.0
+   Compiling event-listener v5.4.2
+   Compiling thiserror v2.0.28
+   Compiling idna_adapter v1.2.2
+   Compiling webpki-roots v0.26.11
+   Compiling crossbeam-queue v0.3.14
+   Compiling hashlink v0.10.0
+   Compiling either v1.19.0
+   Compiling parking_lot_core v0.9.12
+   Compiling crypto-common v0.1.7
+   Compiling spin v0.9.9
+   Compiling libsqlite3-sys v0.30.1
+   Compiling http v1.6.0
+   Compiling ryu v1.0.23
+   Compiling serde_urlencoded v0.7.1
+   Compiling digest v0.10.7
+   Compiling parking_lot v0.12.5
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling futures-intrusive v0.5.0
+   Compiling sha2 v0.10.9
+   Compiling http-body v1.1.0
+   Compiling chrono v0.4.46
+   Compiling atoi v2.0.0
+   Compiling bitflags v2.13.4
+   Compiling foreign-types-shared v0.1.1
+   Compiling openssl v0.10.83
+   Compiling foreign-types v0.3.2
+   Compiling tokio-stream v0.1.19
+   Compiling sqlx-core v0.8.6
+   Compiling getrandom v0.4.4
+   Compiling futures-executor v0.3.34
+   Compiling flume v0.11.1
+   Compiling tokio-util v0.7.20
+   Compiling sync_wrapper v1.0.3
+   Compiling base64 v0.22.1
+   Compiling fnv v1.0.7
+   Compiling try-lock v0.2.5
+   Compiling atomic-waker v1.1.2
+   Compiling tower-service v0.3.3
+   Compiling h2 v0.4.21
+   Compiling want v0.3.2
+   Compiling native-tls v0.2.18
+   Compiling uuid v1.30.1
+   Compiling sqlx-sqlite v0.8.6
+   Compiling httparse v1.10.1
+   Compiling syn v2.0.119
+   Compiling openssl-probe v0.2.2
+   Compiling unicase v2.10.0
+   Compiling mime_guess v2.0.5
+   Compiling hyper v1.13.1
+   Compiling ipnet v2.12.3
+   Compiling regex-syntax v0.8.12
+   Compiling sqlx-macros-core v0.8.6
+   Compiling base64 v0.23.1
+   Compiling tower-layer v0.3.3
+   Compiling tower v0.5.3
+   Compiling sqlx-macros v0.8.6
+   Compiling hyper-util v0.1.23
+   Compiling regex-automata v0.4.19
+   Compiling tokio-native-tls v0.3.1
+   Compiling http-body-util v0.1.5
+   Compiling lazy_static v1.5.1
+   Compiling core_detect v1.0.0
+   Compiling simdutf8 v0.1.5
+   Compiling mime v0.3.18
+   Compiling hyper-tls v0.6.0
+   Compiling encoding_rs v0.8.44
+   Compiling sharded-slab v0.1.7
+   Compiling sqlx v0.8.6
+   Compiling matchers v0.2.0
+   Compiling anyhow v1.0.105
+   Compiling tower-http v0.6.11
+   Compiling tracing-log v0.2.0
+   Compiling thread_local v1.1.10
+   Compiling nu-ansi-term v0.50.3
+   Compiling tracing-subscriber v0.3.24
+   Compiling reqwest v0.12.28
+   Compiling novaclip-db v0.1.1 (/home/runner/work/novaclip/novaclip/backend/crates/db)
+   Compiling futures v0.3.34
+   Compiling hound v3.5.1
+   Compiling dotenv v0.15.0
+   Compiling novaclip-worker v0.1.1 (/home/runner/work/novaclip/novaclip/backend/crates/worker)
+warning: function `get_audio_duration` is never used
+    --> crates/worker/src/lib.rs:1808:10
+     |
+1808 | async fn get_audio_duration(path: &Path) -> Option<f64> {
+     |          ^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `stitch_media_audio` is never used
+    --> crates/worker/src/lib.rs:1873:10
+     |
+1873 | async fn stitch_media_audio(
+     |          ^^^^^^^^^^^^^^^^^^
+
+warning: function `apply_watermark` is never used
+    --> crates/worker/src/lib.rs:1953:10
+     |
+1953 | async fn apply_watermark(input: &Path, output: &Path, position: &str, opacity: f64, watermark_path: &Path) -> anyhow::Result<()> {
+     |          ^^^^^^^^^^^^^^^
+
+warning: function `extract_audio_segment` is never used
+    --> crates/worker/src/lib.rs:1983:10
+     |
+1983 | async fn extract_audio_segment(input: &Path, start: f64, end: f64, output: &Path) -> anyhow::Result<()> {
+     |          ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `build_simple_words` is never used
+    --> crates/worker/src/lib.rs:2005:4
+     |
+2005 | fn build_simple_words(sentence: &str, total_duration: f64) -> Vec<crate::pipeline::transcribe::DeepgramWord> {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `decode_pcm_s16le` is never used
+  --> crates/worker/src/pipeline/transcribe.rs:65:10
+   |
+65 | async fn decode_pcm_s16le(audio_path: &Path) -> Result<Vec<i16>> {
+   |          ^^^^^^^^^^^^^^^^
+
+warning: function `decode_pcm_f32le` is never used
+  --> crates/worker/src/pipeline/transcribe.rs:98:10
+   |
+98 | async fn decode_pcm_f32le(audio_path: &Path) -> Result<Vec<f32>> {
+   |          ^^^^^^^^^^^^^^^^
+
+warning: field `clip_id` is never read
+  --> crates/worker/src/pipeline/narrate.rs:80:5
+   |
+79 | struct ClipRef {
+   |        ------- field in this struct
+80 |     clip_id: String,
+   |     ^^^^^^^
+
+warning: field `instr_w_start` is never read
+    --> crates/worker/src/pipeline/narrate_direct.rs:1102:43
+     |
+1102 |     struct Interval { instr_text: String, instr_w_start: usize, instr_w_end: usize, evidence: Option<(usize, usize, f64, f64, bool...
+     |            -------- field in this struct  ^^^^^^^^^^^^^
+
+warning: `novaclip-worker` (lib test) generated 9 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 32.57s
+     Running unittests src/lib.rs (target/debug/build/novaclip-worker/65028c177b0145c7/out/novaclip_worker-65028c177b0145c7)
+
+running 23 tests
+test pipeline::ai_crop::tests::center_to_x_frac_clamps_and_centers ... ok
+test pipeline::ai_crop::tests::parse_ai_frames_interpolates_missing ... ok
+test pipeline::clip::tests::entry_at_interpolates_components ... ok
+test pipeline::clip::tests::slug_with_id_appends_and_caps ... ok
+test pipeline::clip::tests::x_frac_at_interpolates_between_keyframes ... ok
+test pipeline::download::tests::upload_paths_cannot_leave_the_uploads_folder ... ok
+test pipeline::download::tests::option_like_urls_are_rejected ... ok
+test pipeline::narrate_direct::tests::distribute_slices_splits_across_segments ... ok
+test pipeline::narrate_direct::tests::double_clip_is_not_marker ... ok
+test pipeline::narrate_direct::tests::fuzzy_match_tolerates_stt_name_mishearing ... ok
+test pipeline::narrate_direct::tests::hard_cut_at_word_boundary ... ok
+test pipeline::narrate_direct::tests::marker_triple_spaced_detected ... ok
+test pipeline::narrate_direct::tests::quoted_correction_rewrites_caption_words_only ... ok
+test pipeline::narrate_direct::tests::salvage_truncated_call_b_recovers_fields ... ok
+test pipeline::narrate_direct::tests::slices_avoid_evidence ... ok
+test pipeline::narrate_direct::tests::slices_partition_and_rotate ... ok
+test pipeline::narrate_direct::tests::sentence_index_gap_split ... ok
+test pipeline::narrate_direct::tests::odd_markers_unclosed ... ok
+test pipeline::narrate_direct::tests::shift_words_offsets ... ok
+test pipeline::narrate_direct::tests::timeline_normal_and_trailing_cases ... FAILED
+test pipeline::narrate_direct::tests::timeline_opens_with_evidence_when_recording_starts_with_marker ... FAILED
+test pipeline::narrate_direct::tests::slices_wrap_and_reuse_after_full_sweep ... ok
+test tests::progress_updates_do_not_undo_a_cancel ... ok
+
+failures:
+
+---- pipeline::narrate_direct::tests::timeline_normal_and_trailing_cases stdout ----
+
+thread 'pipeline::narrate_direct::tests::timeline_normal_and_trailing_cases' (7389) panicked at crates/worker/src/pipeline/narrate_direct.rs:2237:9:
+assertion `left == right` failed
+  left: [Evidence(0), Evidence(1), Narration(0), Narration(1), Narration(2)]
+ right: [Narration(0), Evidence(0), Narration(1), Evidence(1), Narration(2)]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- pipeline::narrate_direct::tests::timeline_opens_with_evidence_when_recording_starts_with_marker stdout ----
+
+thread 'pipeline::narrate_direct::tests::timeline_opens_with_evidence_when_recording_starts_with_marker' (7390) panicked at crates/worker/src/pipeline/narrate_direct.rs:2222:9:
+assertion `left == right` failed
+  left: [Evidence(0), Evidence(1), Narration(0), Narration(1)]
+ right: [Evidence(0), Narration(0), Evidence(1), Narration(1)]
+
+
+failures:
+    pipeline::narrate_direct::tests::timeline_normal_and_trailing_cases
+    pipeline::narrate_direct::tests::timeline_opens_with_evidence_when_recording_starts_with_marker
+
+test result: FAILED. 21 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p novaclip-worker --lib`
