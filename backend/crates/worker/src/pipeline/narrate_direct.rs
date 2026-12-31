@@ -870,15 +870,18 @@ fn parse_stored<T: serde::de::DeserializeOwned>(s: &Option<String>) -> Option<T>
 }
 
 async fn load_plan_row(db: &DbPool, task_id: &str) -> Result<PlanRow> {
-    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
+    // NOTE: sqlx tuple FromRow caps at 16 columns — defect_chat_json is fetched separately below.
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
         sqlx::query_as(
-            "SELECT vo_path, script_text, status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json, defect_chat_json FROM narrate_direct_plans WHERE task_id = ?",
+            "SELECT vo_path, script_text, status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json FROM narrate_direct_plans WHERE task_id = ?",
         )
         .bind(task_id)
         .fetch_optional(db)
         .await?;
-    let (vo_path, script_text, side_status, source_path, _vo_path2, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json, defect_chat_json) =
+    let (vo_path, script_text, side_status, source_path, _vo_path2, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json) =
         row.context("narrate_direct_plans row missing")?;
+    let defect_chat_json: Option<String> = sqlx::query_scalar("SELECT defect_chat_json FROM narrate_direct_plans WHERE task_id = ?")
+        .bind(task_id).fetch_optional(db).await.ok().flatten().flatten();
     Ok(PlanRow { vo_ref: vo_path.clone(), script_text, side_status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json, defect_chat_json })
 }
 
