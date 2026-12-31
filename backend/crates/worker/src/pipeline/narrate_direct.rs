@@ -1170,8 +1170,14 @@ instruction_index: None,
         }
         let ws = open.word_end_idx + 1;
         let we = vo_words_vec.len();
-        let text = aligned_text_for_words(&vo_words_vec, &vo_sentences, &aligned_texts, ws, we);
-        intervals.push(Interval { instr_text: text, instr_w_start: ws, instr_w_end: we, evidence: None });
+        // A stray trailing marker with no words after it (job 7ac3196d:
+        // "…arrived. clip clip clip" then EOF) is NOT an instruction —
+        // closing it at EOF would create an empty interval and a bogus
+        // best-candidate match. Only close when instruction words exist.
+        if ws < we {
+            let text = aligned_text_for_words(&vo_words_vec, &vo_sentences, &aligned_texts, ws, we);
+            intervals.push(Interval { instr_text: text, instr_w_start: ws, instr_w_end: we, evidence: None });
+        }
         prev_end = vo_dur;
     }
     if markers.len() % 2 == 0 && vo_dur > prev_end + 0.05 {
@@ -1766,11 +1772,17 @@ async fn render_direct(
     // disk) — rendering it silently produces a narration-only video.
     {
         let vo_words: Vec<DeepgramWord> = parse_stored(&row.vo_words_json).unwrap_or_default();
-        let n_markers = detect_markers(&vo_words).len();
+        let markers_found = detect_markers(&vo_words);
+        let n_markers = markers_found.len();
         if n_markers >= 2 {
             let eof_close = waived_modes(&row.defect_chat_json)
                 .iter().any(|(c, m)| c == "UNCLOSED_INTERVAL" && m == "close_at_eof");
-            let expected = n_markers / 2 + if eof_close && n_markers % 2 == 1 { 1 } else { 0 };
+            // EOF-closed interval counts only when words follow the stray
+            // opening marker (mirrors plan_direct); a trailing marker at
+            // EOF with nothing after it is not an instruction.
+            let eof_has_words = n_markers % 2 == 1
+                && markers_found.last().map(|m| m.word_end_idx + 1 < vo_words.len()).unwrap_or(false);
+            let expected = n_markers / 2 + if eof_close && eof_has_words { 1 } else { 0 };
             let have = segments.iter().filter(|s| s["type"] == "evidence").count();
             if have < expected {
                 bail!("Render refused: this plan has {} of {} instruction moments matched — the analysis is stale or incomplete. Click \"Retry analysis\" and wait for the edit plan to finish, then render again.", have, expected);
