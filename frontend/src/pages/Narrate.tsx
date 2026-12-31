@@ -352,8 +352,8 @@ function DefectChat({ jobId, code, initialChat, waivedMode, planning, onApplied,
 
   if (!open) {
     return (
-      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(true)} style={{ color: "#22d3ee", fontWeight: 700, marginTop: "0.4rem" }} data-testid={`defect-chat-open-${code}`}>
-        Ask AI about this error{messages.length ? ` (${messages.length})` : ""}
+      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(true)} style={{ color: waivedMode ? "#4ade80" : "#22d3ee", fontWeight: 700, marginTop: "0.4rem" }} data-testid={`defect-chat-open-${code}`}>
+        {waivedMode ? "Resolved ✓ — " : ""}Ask AI about this error{messages.length ? ` (${messages.length})` : ""}
       </button>
     );
   }
@@ -467,6 +467,7 @@ export default function Narrate() {
   const dPlanningKeyRef = useRef("");
   const [dRunSeq, setDRunSeq] = useState(0);
   const [dPlan, setDPlan] = useState<any>(null);
+  const [dDetailsJob, setDDetailsJob] = useState<any>(null); // job shown in the details popup (Open button)
   const [evEdits, setEvEdits] = useState<Record<number, { ss: number; es: number; crop: string; acked: boolean; keyframes?: { t: number; x_frac: number }[] }>>({});
   const [cropModalSeg, setCropModalSeg] = useState<number | null>(null);
   const [driveBusy, setDriveBusy] = useState<"" | "export" | "import">("");
@@ -1165,7 +1166,7 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                         <div style={{ fontSize: "0.72rem", color: failed ? "#f87171" : "#888" }}>{t.status}{t.progress > 0 && t.status !== "completed" ? ` ${t.progress}%` : ""}{t.progress_message ? ` — ${t.progress_message}` : ""}{failed && t.error_message ? ` — ${String(t.error_message).slice(0, 120)}` : ""}{showTimer && <ElapsedTimer from={t.created_at} frozenAt={timerFrozenAt} style={{ marginLeft: "0.4rem" }} />}</div>
                       </div>
                       <span style={{ fontSize: "0.68rem", fontWeight: 900, padding: "0.15rem 0.55rem", borderRadius: "999px", background: badgeBg, color: "#fff", textTransform: "uppercase", flexShrink: 0 }}>{t.status}</span>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => openDirectJob(t.id)} style={{ flexShrink: 0 }}>{t.id === dJobId ? "Open ✓" : "Open"}</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setDDetailsJob(t); openDirectJob(t.id); }} style={{ flexShrink: 0 }}>{t.id === dJobId ? "Open ✓" : "Open"}</button>
                     </div>
                   );
                 })}
@@ -1274,13 +1275,13 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
           )}
 
           {Array.isArray(dPlan?.defects) && dPlan.defects.length > 0 && (!dPlanning || dPlan.defects.some((d: any) => d.code === "MATCH_NOT_FOUND")) && (
-            <div style={{ ...card, borderColor: "rgba(239,68,68,0.5)" }}>
-              <label style={{ ...labelStyle, color: "#ef4444" }}>Fix your recording ({dPlan.defects.filter((d: any) => d.blocking).length} blocking)</label>
+            <div style={{ ...card, borderColor: dPlan.defects.some((d: any) => d.blocking) ? "rgba(239,68,68,0.5)" : "rgba(74,222,128,0.45)" }}>
+              <label style={{ ...labelStyle, color: dPlan.defects.some((d: any) => d.blocking) ? "#ef4444" : "#4ade80" }}>{dPlan.defects.some((d: any) => d.blocking) ? `Fix your recording (${dPlan.defects.filter((d: any) => d.blocking).length} blocking)` : "Recording defects — resolved (0 blocking)"}</label>
               {dPlan.provider_error && <div style={{ fontSize: "0.75rem", color: "#fbbf24", marginBottom: "0.5rem" }}>Latest run failed above — defects below are from the previous run. The moment chat below still applies.</div>}
               {dPlanning && <div style={{ fontSize: "0.75rem", color: "#aaa", marginBottom: "0.5rem" }}>Re-planning — spinner follows the worker's live progress above.</div>}
               {dPlan.defects.map((d: any, i: number) => (
                 <div key={i} style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "8px", padding: "0.5rem 0.7rem", marginBottom: "0.4rem", fontSize: "0.8rem", color: "#ddd" }}>
-                  <b style={{ color: "#ef4444" }}>{d.code}</b> — {d.message}
+                  <b style={{ color: d.blocking ? "#ef4444" : "#4ade80" }}>{d.code}{(!d.blocking || d.waived) && " ✓ Resolved"}</b> — {d.message}
                   {d.say_exactly && <div style={{ marginTop: "0.25rem", color: "#fbbf24" }}>Say exactly: “{d.say_exactly}” at that point, then re-upload / retry.</div>}
                   {d.code !== "MATCH_NOT_FOUND" && (
                     <DefectChat
@@ -1314,7 +1315,7 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
           )}
 
           {dPlan?.edl && (
-            <div style={card}>
+            <div style={{ ...card, scrollMarginTop: "80px" }} id="direct-plan">
               <label style={labelStyle}><Check size={15} color="#22d3ee" /> Review the edit plan — estimated final duration: <b style={{ color: "#fff" }}>{fmtDur(dPlan.edl.estimated_duration || 0)}</b> ({Math.round(dPlan.edl.estimated_duration || 0)}s)</label>
               <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
                 {dPlan.edl.segments.filter((s: any) => s.type === "evidence").map((s: any) => {
@@ -1463,9 +1464,12 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                 </div>
               </div>
               <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap", marginTop: "1.25rem", paddingTop: "1rem", borderTop: "1px solid rgba(255,255,255,0.1)" }}>
-                <button type="button" onClick={renderDirect} disabled={!!dBusy} className="btn btn-primary" style={{ background: "var(--accent)", color: "#000", fontWeight: 800, minHeight: "44px", padding: "0.7rem 1.25rem", display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                <button type="button" onClick={renderDirect} disabled={!!dBusy || !!dPlanning || (dPlan.status && !["ready", "needs_review", "completed"].includes(dPlan.status))} title={dPlan.status && !["ready", "needs_review", "completed"].includes(dPlan.status) ? "Finish analysis first — rendering unlocks when the edit plan is ready" : undefined} className="btn btn-primary" style={{ background: "var(--accent)", color: "#000", fontWeight: 800, minHeight: "44px", padding: "0.7rem 1.25rem", display: "inline-flex", alignItems: "center", gap: "0.5rem", opacity: (dPlan.status && !["ready", "needs_review", "completed"].includes(dPlan.status)) ? 0.45 : 1 }}>
                   <Mic size={16} /> {dBusy || "Save edits & render Direct video"}
                 </button>
+                {dPlan.status && !["ready", "needs_review", "completed"].includes(dPlan.status) && (
+                  <span style={{ fontSize: "0.78rem", color: "#fbbf24" }}>Plan status: {dPlan.status} — click “Retry analysis” above and let the edit plan finish first. Rendering unlocks when it’s ready (this prevents rendering a stale narration-only plan).</span>
+                )}
               </div>
               {exportPop && (
                 <div style={{ position: "fixed", inset: 0, zIndex: 10000, background: "rgba(0,0,0,0.85)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", padding: "1.25rem" }}>
@@ -1495,6 +1499,52 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
             </div>
           )}
 
+              {dDetailsJob && (
+                <div style={{ position: "fixed", inset: 0, zIndex: 10001, background: "rgba(0,0,0,0.85)", backdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", padding: "1rem" }} onClick={() => setDDetailsJob(null)}>
+                  <div style={{ width: "min(560px, 100%)", maxHeight: "88vh", overflowY: "auto", background: "#121218", border: "1px solid rgba(255,255,255,0.14)", borderRadius: "16px", padding: "1.25rem" }} onClick={(e) => e.stopPropagation()}>
+                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "0.75rem", marginBottom: "0.75rem" }}>
+                      <div style={{ fontWeight: 800, fontSize: "1rem", color: "#fff", minWidth: 0 }}>{dDetailsJob.source_title || dDetailsJob.source_url || "Direct job"}</div>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDDetailsJob(null)} style={{ flexShrink: 0 }}>✕ Close</button>
+                    </div>
+                    {(() => {
+                      const planHere = dJobId === dDetailsJob.id ? dPlan : null;
+                      const row = (k: string, v: any) => v !== undefined && v !== null && v !== "" ? (
+                        <div key={k} style={{ display: "flex", gap: "0.6rem", padding: "0.35rem 0", borderBottom: "1px solid rgba(255,255,255,0.06)", fontSize: "0.82rem" }}>
+                          <span style={{ color: "#888", fontWeight: 700, flex: "0 0 118px" }}>{k}</span>
+                          <span style={{ color: "#ddd", wordBreak: "break-word", minWidth: 0 }}>{String(v)}</span>
+                        </div>
+                      ) : null;
+                      const evCount = planHere?.edl?.segments?.filter((s: any) => s.type === "evidence").length;
+                      const narrCount = planHere?.edl?.segments?.filter((s: any) => s.type === "narration").length;
+                      return (
+                        <div>
+                          {row("Status", dDetailsJob.status)}
+                          {row("Plan status", planHere?.status)}
+                          {row("Progress", dDetailsJob.progress !== undefined && dDetailsJob.progress !== null ? `${dDetailsJob.progress}%` : undefined)}
+                          {row("Progress message", dDetailsJob.progress_message || planHere?.progress_message)}
+                          {row("Created", dDetailsJob.created_at)}
+                          {row("Updated", dDetailsJob.updated_at)}
+                          {row("Completed", dDetailsJob.completed_at)}
+                          {row("Task ID", dDetailsJob.id)}
+                          {row("Source URL", dDetailsJob.source_url)}
+                          {row("Error", dDetailsJob.error_message)}
+                          {row("Blocking defects", Array.isArray(planHere?.defects) ? planHere.defects.filter((d: any) => d.blocking).length : undefined)}
+                          {row("All defects", Array.isArray(planHere?.defects) ? planHere.defects.length : undefined)}
+                          {row("Evidence moments", evCount !== undefined ? evCount : undefined)}
+                          {row("Narration parts", narrCount !== undefined ? narrCount : undefined)}
+                          {row("Estimated duration", planHere?.edl?.estimated_duration ? `${fmtDur(planHere.edl.estimated_duration)} (${Math.round(planHere.edl.estimated_duration)}s)` : undefined)}
+                          {!planHere && <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.82rem", color: "#aaa", marginTop: "0.6rem" }}><span className="spinner" style={{ width: 16, height: 16 }} /> Loading full plan details…</div>}
+                          {planHere?.provider_error && <div style={{ fontSize: "0.78rem", color: "#fca5a5", marginTop: "0.6rem", wordBreak: "break-word" }}>AI/provider error ({planHere.provider_error.stage || "?"}): {String(planHere.provider_error.error || "").slice(0, 300)}</div>}
+                        </div>
+                      );
+                    })()}
+                    <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "1rem" }}>
+                      <button type="button" className="btn btn-primary" style={{ background: "var(--accent)", color: "#000", fontWeight: 800, minHeight: "42px", padding: "0.6rem 1.1rem" }} onClick={() => { setDDetailsJob(null); setTimeout(() => document.getElementById("direct-plan")?.scrollIntoView({ behavior: "smooth", block: "start" }), 60); }}>Open full workspace ↓</button>
+                      <button type="button" className="btn btn-secondary" style={{ minHeight: "42px" }} onClick={() => setDDetailsJob(null)}>Close</button>
+                    </div>
+                  </div>
+                </div>
+              )}
           {!dPlan?.edl && dJobId && !dPlanning && !dPlan?.provider_error && (
             <div style={card}>
               <div style={{ fontSize: "0.85rem", color: "#ccc" }}>Analyzing… status: <b style={{ color: "#fff" }}>{dPlan?.task_status || dPlan?.status || "queued"}</b>{dPlan?.progress_message ? ` — ${dPlan.progress_message}` : ""} <ElapsedTimer from={dPlan?.created_at || dPlan?.started_at || dPlanningSince} /></div>

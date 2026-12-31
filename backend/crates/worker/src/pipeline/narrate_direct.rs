@@ -831,7 +831,9 @@ fn aligned_text_for_words(
 }
 
 fn count_script_markers(script: &str) -> usize {
-    let toks: Vec<String> = script.split_whitespace().map(normalize_for_match).collect();
+    // Normalize the WHOLE script first: "clip,clip,clip" (commas, no spaces)
+    // must count as one marker triple, not a single opaque token.
+    let toks: Vec<String> = normalize_for_match(script).split_whitespace().map(|s| s.to_string()).collect();
     let mut count = 0usize;
     let mut i = 0usize;
     while i + 2 < toks.len() {
@@ -1055,19 +1057,27 @@ async fn plan_direct(
     let script = row.script_text.clone().unwrap_or_default();
     let temp_dir = PathBuf::from(&cfg.temp_dir);
 
-    // --- disk gate (download estimate) ---
-    let est: u64 = match cfg.source_quality.as_str() {
-        "720" => 350_000_000,
-        "1080" => 600_000_000,
-        _ => 1_400_000_000,
-    };
-    check_disk(&temp_dir, est, "source download")?;
-
     // --- source: download + transcribe + sentence index (checkpointed) ---
     // Inputs for a job are immutable (URL/quality/VO/script fixed at create),
     // so stored checkpoints for this task are always safe to reuse on retry.
+    // Disk gate (download estimate) applies ONLY when a fresh download is
+    // actually needed — a re-plan with a valid source checkpoint on disk
+    // must never die on the download estimate (job 7ac3196d: re-plan after
+    // defect waivers failed at 874MB free and matching never ran, leaving
+    // a stale narration-only EDL that later rendered).
     let ckpt_src_words: Option<Vec<DeepgramWord>> = parse_stored(&row.source_words_json);
     let ckpt_src_sents: Option<Vec<SourceSentence>> = parse_stored(&row.source_sentences_json);
+    let reuse_src_ckpt = matches!(&row.source_path, Some(p) if Path::new(p).exists())
+        && ckpt_src_words.as_ref().map(|w| !w.is_empty()).unwrap_or(false)
+        && ckpt_src_sents.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
+    if !reuse_src_ckpt {
+        let est: u64 = match cfg.source_quality.as_str() {
+            "720" => 350_000_000,
+            "1080" => 600_000_000,
+            _ => 1_400_000_000,
+        };
+        check_disk(&temp_dir, est, "source download")?;
+    }
     let (source_path, source_dur, source_words_vec, source_sentences) =
         if let (Some(p), Some(words), Some(sents)) = (&row.source_path, &ckpt_src_words, &ckpt_src_sents) {
             let path = PathBuf::from(p);
@@ -1749,6 +1759,24 @@ async fn render_direct(
         }
     }
     let segments = edl["segments"].as_array().context("EDL has no segments")?.clone();
+    // Stale-plan gate: if the VO contains clip…clip…clip… instruction
+    // intervals, the EDL MUST contain one evidence segment per interval.
+    // A narration-only EDL means analysis was blocked/failed before
+    // matching ran (e.g. waivers demoted defects but the re-plan died on
+    // disk) — rendering it silently produces a narration-only video.
+    {
+        let vo_words: Vec<DeepgramWord> = parse_stored(&row.vo_words_json).unwrap_or_default();
+        let n_markers = detect_markers(&vo_words).len();
+        if n_markers >= 2 {
+            let eof_close = waived_modes(&row.defect_chat_json)
+                .iter().any(|(c, m)| c == "UNCLOSED_INTERVAL" && m == "close_at_eof");
+            let expected = n_markers / 2 + if eof_close && n_markers % 2 == 1 { 1 } else { 0 };
+            let have = segments.iter().filter(|s| s["type"] == "evidence").count();
+            if have < expected {
+                bail!("Render refused: this plan has {} of {} instruction moments matched — the analysis is stale or incomplete. Click \"Retry analysis\" and wait for the edit plan to finish, then render again.", have, expected);
+            }
+        }
+    }
     for seg in &segments {
         if seg["type"] == "evidence" {
             let conf = seg["confidence"].as_f64().unwrap_or(1.0);
@@ -2261,6 +2289,15 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0].start - 100.0).abs() < 1e-9);
         assert!((out[1].end - 100.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn script_marker_count_handles_commas_and_ellipses() {
+        // Job 7ac3196d: pasted script used "clip,clip,clip" — must count.
+        assert_eq!(count_script_markers("clip,clip,clip\nhello\nclip,clip,clip"), 2);
+        assert_eq!(count_script_markers("clip... clip... clip..."), 1);
+        assert_eq!(count_script_markers("clip clip clip and clip clip clip"), 2);
+        assert_eq!(count_script_markers("no markers here"), 0);
     }
 
     #[test]
