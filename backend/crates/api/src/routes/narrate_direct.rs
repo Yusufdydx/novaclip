@@ -538,7 +538,7 @@ async fn moment_chat(
     let cur_reasoning = entry_snapshot["reasoning"].as_str().unwrap_or("");
     let last_proposal = entry_snapshot["chat"].as_array()
         .and_then(|c| c.iter().rev().find(|m| m["proposal"].is_object()))
-        .and_then(|m| m["proposal"].clone());
+        .map(|m| m["proposal"].clone());
 
     // Transcript window: around the current match (or last proposal), else
     // the sentences most overlapping the instruction wording.
@@ -646,7 +646,7 @@ async fn apply_moment_proposal(
         Some(p) => p,
         None => entry_snapshot["chat"].as_array()
             .and_then(|c| c.iter().rev().find(|m| m["proposal"].is_object()))
-            .and_then(|m| m["proposal"].clone())
+            .map(|m| m["proposal"].clone())
             .unwrap_or(json!(null)),
     };
     let ss = proposal["start_sentence"].as_u64();
