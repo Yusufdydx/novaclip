@@ -602,7 +602,7 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
       try {
         const d = await fetchDirectPlan(dJobId);
         const st = d.task_status || d.status;
-        if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) { stop = true; setDPlanning(false); setDCorrBusy({}); }
+        if (["ready", "needs_review", "needs_rerecord", "completed", "error", "failed", "cancelled"].includes(st)) { stop = true; setDPlanning(false); }
         else setDPlanning(true);
         setDLoadError("");
       } catch (e: any) { setDLoadError(e?.message || "Failed to load your Direct job — retrying…"); }
