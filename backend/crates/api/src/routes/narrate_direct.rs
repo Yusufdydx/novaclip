@@ -248,7 +248,7 @@ async fn get_plan(
     let (task_status, progress, progress_message) = task.unwrap_or_default();
     let defect_chat_raw: Option<String> = sqlx::query_scalar(
         "SELECT defect_chat_json FROM narrate_direct_plans WHERE task_id = ?",
-    ).bind(id).fetch_optional(&state.db).await.ok().flatten().flatten();
+    ).bind(&id).fetch_optional(&state.db).await.ok().flatten().flatten();
     Ok(Json(json!({
         "task_id": id,
         "status": status,
