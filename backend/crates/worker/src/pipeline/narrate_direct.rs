@@ -429,7 +429,7 @@ pub fn timeline_events(narration_ranges: &[(f64, f64)], interval_open_starts: &[
     let mut events = Vec::new();
     let mut ni = 0usize;
     for (p, open) in interval_open_starts.iter().enumerate() {
-        if ni < narration_ranges.len() && (narration_ranges[ni].1 - open).abs() < 0.06 {
+        if ni < narration_ranges.len() && narration_ranges[ni].1 <= *open + 0.06 {
             events.push(TimelineEvent::Narration(ni));
             ni += 1;
         }
