@@ -410,6 +410,38 @@ pub fn distribute_slices(all: &[NarrationSlice], durations: &[f64]) -> Vec<Vec<N
     out
 }
 
+/// One segment of the final timeline, in playback order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineEvent {
+    Narration(usize),
+    Evidence(usize),
+}
+
+/// Order narration ranges and interval evidence the way they occur in the
+/// VO recording: the narration range ending at an interval's opening
+/// marker plays first, then that interval's evidence; any trailing
+/// narration after the last interval plays last. Narration ranges are
+/// consumed in recording order, so a recording that OPENS with
+/// 'clip clip clip' (no leading narration range) still starts with
+/// evidence 0 — index-pairing the two lists would shift every evidence
+/// clip one segment late and drop the last one.
+pub fn timeline_events(narration_ranges: &[(f64, f64)], interval_open_starts: &[f64]) -> Vec<TimelineEvent> {
+    let mut events = Vec::new();
+    let mut ni = 0usize;
+    for (p, open) in interval_open_starts.iter().enumerate() {
+        if ni < narration_ranges.len() && (narration_ranges[ni].1 - open).abs() < 0.06 {
+            events.push(TimelineEvent::Narration(ni));
+            ni += 1;
+        }
+        events.push(TimelineEvent::Evidence(p));
+    }
+    while ni < narration_ranges.len() {
+        events.push(TimelineEvent::Narration(ni));
+        ni += 1;
+    }
+    events
+}
+
 // ------------------------------------------------------------------ async stage flow
 
 async fn run_ffmpeg(args: &[String]) -> Result<()> {
@@ -1341,54 +1373,68 @@ instruction_index: Some(ii),
     let mut segments: Vec<Value> = Vec::new();
     let mut caption_words: Vec<DeepgramWord> = Vec::new();
     let mut cursor = 0.0f64;
-    for (ni, (vs, ve)) in narration_ranges.iter().enumerate() {
-        let dur = ve - vs;
-        let slices_json: Vec<Value> = seg_slices.get(ni).cloned().unwrap_or_default().iter()
-            .map(|s| json!({"source_start": s.source_start, "source_end": s.source_end, "zone": s.zone, "sweep": s.sweep}))
-            .collect();
-        let mut narr_seg = json!({"type": "narration", "vo_start": vs, "vo_end": ve, "final_start": cursor, "slices": slices_json});
-        if cfg.crop_position == "colab" {
-            narr_seg["tracking_pending"] = json!(true);
-        }
-        segments.push(narr_seg);
-        // VO caption words with script-aligned text where word counts match
-        // 1:1 (timestamps always from audio — plan D7); evidence words below
-        // come from the separate source transcript (merged track, plan §10).
-        caption_words.extend(narration_caption_words(&vo_words_vec, &vo_sentences, &aligned_texts, *vs, *ve, cursor));
-        cursor += dur;
-        if let Some(iv) = intervals.get(ni) {
-            if let Some((ss, es, st, en, _hard, conf, matched)) = &iv.evidence {
-                let flags = match_notes.iter()
-                    .find(|m| m["instruction_index"] == json!(ni))
-                    .and_then(|m| m["flags"].as_array()).cloned().unwrap_or_default();
-                let mut ev_seg = json!({
-                    "type": "evidence", "instruction_index": ni,
-                    "instruction_text": iv.instr_text,
-                    "start_sentence": ss, "end_sentence": es,
-                    "source_start": st, "source_end": en,
-                    "final_start": cursor,
-                    "crop": resolve_crop_position(&cfg.crop_position, ni), "confidence": conf,
-                    "matched_text": matched,
-                    "flags": flags, "acked": false
-                });
-                // P8: AI-placed crop from the bracket checkpoint (if any) —
-                // render_direct prefers crop_keyframes over the static crop.
-                if let Some(m) = match_notes.iter().find(|m| m["instruction_index"].as_u64() == Some(ni as u64)) {
-                    if let Some(kfs) = m.get("crop_keyframes").filter(|c| c.as_array().map(|a| !a.is_empty()).unwrap_or(false)) {
-                        ev_seg["crop_keyframes"] = kfs.clone();
-                        ev_seg["crop_source"] = json!("ai");
+    // Emit in true timeline order (see timeline_events): narration before
+    // an interval, then that interval's evidence. Index-pairing
+    // narration_ranges[ni] with intervals[ni] broke whenever the recording
+    // opened with 'clip clip clip' (no leading narration range): the video
+    // began with the post-instruction narration, every evidence clip sat
+    // one segment late, and the last interval's evidence was dropped.
+    let open_starts: Vec<f64> = (0..intervals.len()).map(|p| markers[p * 2].start).collect();
+    for event in timeline_events(&narration_ranges, &open_starts) {
+        match event {
+            TimelineEvent::Narration(ni) => {
+                let (vs, ve) = narration_ranges[ni];
+                let dur = ve - vs;
+                let slices_json: Vec<Value> = seg_slices.get(ni).cloned().unwrap_or_default().iter()
+                    .map(|s| json!({"source_start": s.source_start, "source_end": s.source_end, "zone": s.zone, "sweep": s.sweep}))
+                    .collect();
+                let mut narr_seg = json!({"type": "narration", "vo_start": vs, "vo_end": ve, "final_start": cursor, "slices": slices_json});
+                if cfg.crop_position == "colab" {
+                    narr_seg["tracking_pending"] = json!(true);
+                }
+                segments.push(narr_seg);
+                // VO caption words with script-aligned text where word counts match
+                // 1:1 (timestamps always from audio — plan D7); evidence words below
+                // come from the separate source transcript (merged track, plan §10).
+                caption_words.extend(narration_caption_words(&vo_words_vec, &vo_sentences, &aligned_texts, vs, ve, cursor));
+                cursor += dur;
+            }
+            TimelineEvent::Evidence(p) => {
+                if let Some(iv) = intervals.get(p) {
+                    if let Some((ss, es, st, en, _hard, conf, matched)) = &iv.evidence {
+                        let flags = match_notes.iter()
+                            .find(|m| m["instruction_index"] == json!(p))
+                            .and_then(|m| m["flags"].as_array()).cloned().unwrap_or_default();
+                        let mut ev_seg = json!({
+                            "type": "evidence", "instruction_index": p,
+                            "instruction_text": iv.instr_text,
+                            "start_sentence": ss, "end_sentence": es,
+                            "source_start": st, "source_end": en,
+                            "final_start": cursor,
+                            "crop": resolve_crop_position(&cfg.crop_position, p), "confidence": conf,
+                            "matched_text": matched,
+                            "flags": flags, "acked": false
+                        });
+                        // P8: AI-placed crop from the bracket checkpoint (if any) —
+                        // render_direct prefers crop_keyframes over the static crop.
+                        if let Some(m) = match_notes.iter().find(|m| m["instruction_index"].as_u64() == Some(p as u64)) {
+                            if let Some(kfs) = m.get("crop_keyframes").filter(|c| c.as_array().map(|a| !a.is_empty()).unwrap_or(false)) {
+                                ev_seg["crop_keyframes"] = kfs.clone();
+                                ev_seg["crop_source"] = json!("ai");
+                            }
+                        }
+                        if cfg.crop_position == "colab" {
+                            ev_seg["tracking_pending"] = json!(true);
+                        }
+                        segments.push(ev_seg);
+                        let cap_start = caption_words.len();
+                        caption_words.extend(shift_words(&source_words_vec, *st, *en, cursor));
+                        if let Some(corr) = corrections_map.get(&p) {
+                            apply_quoted_correction(&mut caption_words[cap_start..], corr);
+                        }
+                        cursor += en - st;
                     }
                 }
-                if cfg.crop_position == "colab" {
-                    ev_seg["tracking_pending"] = json!(true);
-                }
-                segments.push(ev_seg);
-                let cap_start = caption_words.len();
-                caption_words.extend(shift_words(&source_words_vec, *st, *en, cursor));
-                if let Some(corr) = corrections_map.get(&ni) {
-                    apply_quoted_correction(&mut caption_words[cap_start..], corr);
-                }
-                cursor += en - st;
             }
         }
     }
@@ -2164,5 +2210,51 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0].start - 100.0).abs() < 1e-9);
         assert!((out[1].end - 100.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timeline_opens_with_evidence_when_recording_starts_with_marker() {
+        // "clip clip clip" at t=0: no leading narration range. Evidence 0 must
+        // be the FIRST segment (regression: index-pairing put narration first,
+        // shifted every evidence clip late, and dropped the last interval).
+        let ranges = vec![(30.0, 45.0), (70.0, 90.0)]; // between I0-I1, trailing after I1
+        let opens = vec![0.0, 55.0];
+        assert_eq!(
+            timeline_events(&ranges, &opens),
+            vec![
+                TimelineEvent::Evidence(0),
+                TimelineEvent::Narration(0),
+                TimelineEvent::Evidence(1),
+                TimelineEvent::Narration(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn timeline_normal_and_trailing_cases() {
+        // Starts and ends with narration.
+        let ranges = vec![(0.0, 10.0), (30.0, 45.0), (70.0, 90.0)];
+        assert_eq!(
+            timeline_events(&ranges, &[12.0, 55.0]),
+            vec![
+                TimelineEvent::Narration(0), TimelineEvent::Evidence(0),
+                TimelineEvent::Narration(1), TimelineEvent::Evidence(1),
+                TimelineEvent::Narration(2),
+            ]
+        );
+        // Ends with a closing marker: no trailing narration range.
+        let ranges = vec![(0.0, 10.0), (30.0, 45.0)];
+        assert_eq!(
+            timeline_events(&ranges, &[12.0, 55.0]),
+            vec![
+                TimelineEvent::Narration(0), TimelineEvent::Evidence(0),
+                TimelineEvent::Narration(1), TimelineEvent::Evidence(1),
+            ]
+        );
+        // Start marker AND end marker, single interval.
+        assert_eq!(
+            timeline_events(&[], &[0.0]),
+            vec![TimelineEvent::Evidence(0)]
+        );
     }
 }
