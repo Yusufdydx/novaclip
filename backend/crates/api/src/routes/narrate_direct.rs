@@ -19,6 +19,8 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/correction", post(submit_correction))
         .route("/narrate-direct/jobs/{id}/moments/{idx}/chat", post(moment_chat))
         .route("/narrate-direct/jobs/{id}/moments/{idx}/apply-proposal", post(apply_moment_proposal))
+        .route("/narrate-direct/jobs/{id}/defects/chat", post(defect_chat))
+        .route("/narrate-direct/jobs/{id}/defects/apply-resolution", post(apply_defect_resolution))
         .route("/narrate-direct/jobs/{id}/frame", get(evidence_frame))
         .route("/narrate-direct/jobs/{id}/segment-bundle", get(segment_bundle))
         .route("/narrate-direct/jobs/{id}/job-bundle", get(job_bundle))
@@ -244,6 +246,9 @@ async fn get_plan(
     .ok()
     .flatten();
     let (task_status, progress, progress_message) = task.unwrap_or_default();
+    let defect_chat_raw: Option<String> = sqlx::query_scalar(
+        "SELECT defect_chat_json FROM narrate_direct_plans WHERE task_id = ?",
+    ).bind(id).fetch_optional(&state.db).await.ok().flatten().flatten();
     Ok(Json(json!({
         "task_id": id,
         "status": status,
@@ -258,6 +263,7 @@ async fn get_plan(
         "matches": parse_json(&matches),
         "edl": parse_json(&edl),
         "provider_error": parse_json(&provider_error),
+        "defect_chat": parse_json(&defect_chat_raw),
     })))
 }
 
@@ -685,6 +691,147 @@ async fn apply_moment_proposal(
     save_matches(&state, &id, &matches).await?;
     requeue_planning(&state, &id, "Re-planning this moment with the approved proposal…").await?;
     Ok(Json(json!({"ok": true, "instruction_index": idx, "applied": {"start_sentence": ss, "end_sentence": es, "matched_text": matched_text}})))
+}
+
+
+// ---------- Defect chat: explain + resolve blocking defects conversationally ----------
+
+async fn load_defect_chat(state: &AppState, id: &str) -> Result<Value, (StatusCode, Json<Value>)> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT defect_chat_json FROM narrate_direct_plans WHERE task_id = ?")
+        .bind(id).fetch_optional(&state.db).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?
+        .flatten();
+    Ok(raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or_else(|| json!({"chats": {}, "waived": {}})))
+}
+
+async fn save_defect_chat(state: &AppState, id: &str, v: &Value, defects_patch: Option<&Value>) -> Result<(), (StatusCode, Json<Value>)> {
+    let chat_s = serde_json::to_string(v).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    match defects_patch {
+        Some(dv) => {
+            let def_s = serde_json::to_string(dv).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+            sqlx::query("UPDATE narrate_direct_plans SET defect_chat_json=?, defects_json=?, updated_at=datetime('now') WHERE task_id=?")
+                .bind(chat_s).bind(def_s).bind(id).execute(&state.db).await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+        }
+        None => {
+            sqlx::query("UPDATE narrate_direct_plans SET defect_chat_json=?, updated_at=datetime('now') WHERE task_id=?")
+                .bind(chat_s).bind(id).execute(&state.db).await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+        }
+    }
+    Ok(())
+}
+
+fn waivable_action(code: &str, action: Option<&str>) -> Option<String> {
+    match code {
+        "SCRIPT_AUDIO_MARKER_MISMATCH" => Some("waive_script_marker_mismatch".to_string()),
+        "UNCLOSED_INTERVAL" => {
+            match action {
+                Some("close_at_eof") => Some("close_at_eof".to_string()),
+                _ => Some("drop_unclosed_tail".to_string()),
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct DefectChatRequest { code: String, message: String }
+
+async fn defect_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<DefectChatRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let code = req.code.trim().to_string();
+    if code.is_empty() || code.len() > 80 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "defect code is required"}))));
+    }
+    let message = req.message.trim().to_string();
+    if message.is_empty() || message.chars().count() > 2000 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Message must be 1-2000 characters"}))));
+    }
+    let (_st, _sp, _vp, _ss, _sa, _seg, defects_raw, _matches, edl_raw, provider_error_raw, _script, _ver) = load_side(&state, &id).await?;
+    let defects = parse_json(&defects_raw);
+    let provider_error = parse_json(&provider_error_raw);
+    let edl = parse_json(&edl_raw);
+    let mut dc = load_defect_chat(&state, &id).await?;
+    let history: Vec<Value> = dc["chats"][&code].as_array().cloned().unwrap_or_default().iter().rev().take(12).rev().cloned().collect();
+    let history_text: Vec<String> = history.iter().map(|m| format!("{}: {}", m["role"].as_str().unwrap_or("user"), m["text"].as_str().unwrap_or(""))).collect();
+    let this_defect = defects.as_array().and_then(|a| a.iter().find(|d| d["code"].as_str() == Some(code.as_str())).cloned()).unwrap_or(json!(null));
+    let seg_count = edl["segments"].as_array().map(|a| a.len()).unwrap_or(0);
+    let ev_count = edl["segments"].as_array().map(|a| a.iter().filter(|s2| s2["type"].as_str() == Some("evidence")).count()).unwrap_or(0);
+
+    let system = "You help the user resolve ONE blocking defect in a Narrate Direct job (voice narration with 'clip clip clip' instruction markers; everything between marker pairs is an instruction replaced by the exact source moment; everything outside is kept narration). Reply with ONLY JSON: {\"reply\": string, \"proposal\": null | {\"action\": string, \"label\": string}}. Rules: explain in plain English what is wrong, what will be lost/won by each fix, and propose an action ONLY when the user can safely approve it now. Allowed actions by defect: SCRIPT_AUDIO_MARKER_MISMATCH -> waive_script_marker_mismatch (audio markers rule; pasted script marker count mismatch is ignored; script still cleans names/numbers). UNCLOSED_INTERVAL -> drop_unclosed_tail (final unclosed instruction and anything after it is excluded — the current plan already does this) OR close_at_eof (treat end of audio as the closing marker so the last instruction's moment is kept; narration spoken after that instruction is then inside the interval and lost). MARKER_NOT_FOUND and PROVIDER_ERROR -> proposal must be null: guide re-record / retry / config steps, never invent a fix. Never claim you can edit or recover audio. Keep reply short and concrete.";
+    let user = format!(
+        "DEFECT CODE: {}\nTHIS DEFECT: {}\nALL DEFECTS (current): {}\nPROVIDER ERROR (if any): {}\nPLAN SUMMARY: {} segments total, {} evidence moments; estimated duration {}s.\nALREADY WAIVED: {}\nCHAT SO FAR:\n{}\nUSER MESSAGE:\n{}",
+        code,
+        this_defect.to_string(),
+        defects.to_string(),
+        if provider_error.is_null() { "none".to_string() } else { provider_error.to_string() },
+        seg_count, ev_count, edl["estimated_duration"].as_f64().unwrap_or(0.0),
+        dc["waived"].to_string(),
+        if history_text.is_empty() { "(none)".to_string() } else { history_text.join("\n") },
+        message
+    );
+    let v = gemini_json_chat(&state, system, user).await?;
+    let reply = v["reply"].as_str().unwrap_or("").trim().to_string();
+    let reply = if reply.is_empty() { "(no reply)".to_string() } else { reply };
+    // Validate proposed action for this defect code.
+    let mut proposal: Value = json!(null);
+    if let Some(p) = v["proposal"].as_object() {
+        let act = p["action"].as_str().unwrap_or("");
+        if let Some(valid) = waivable_action(&code, Some(act)) {
+            if valid == act {
+                proposal = json!({
+                    "action": valid,
+                    "label": p["label"].as_str().unwrap_or(""),
+                });
+            }
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    if dc["chats"].as_object().is_none() { dc["chats"] = json!({}); }
+    if dc["chats"][&code].as_array().is_none() { dc["chats"][&code] = json!([]); }
+    if let Some(arr) = dc["chats"][&code].as_array_mut() {
+        arr.push(json!({"role": "user", "text": message.clone(), "ts": now}));
+        arr.push(json!({"role": "assistant", "text": reply.clone(), "proposal": proposal.clone(), "ts": now}));
+    }
+    let chat_out = dc["chats"][&code].clone();
+    save_defect_chat(&state, &id, &dc, None).await?;
+    Ok(Json(json!({"chat": chat_out, "proposal": proposal, "reply": reply, "code": code, "defect_chat": dc})))
+}
+
+#[derive(Deserialize)]
+struct ApplyResolutionRequest { code: String, action: Option<String> }
+
+async fn apply_defect_resolution(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ApplyResolutionRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let code = req.code.trim().to_string();
+    let action = waivable_action(&code, req.action.as_deref())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": format!("Defect {} cannot be waived/resolved from chat — there is no safe automatic fix", code)}))))?;
+    let mode = if code == "SCRIPT_AUDIO_MARKER_MISMATCH" { "waive".to_string() } else { action.clone() };
+    let (_st, _sp, _vp, _ss, _sa, _seg, defects_raw, _m, _edl, _pe, _script, _ver) = load_side(&state, &id).await?;
+    let mut dc = load_defect_chat(&state, &id).await?;
+    if dc["waived"].as_object().is_none() { dc["waived"] = json!({}); }
+    dc["waived"][&code] = json!(mode);
+    // Demote immediately in stored defects so render unblocks; worker keeps
+    // the waiver on re-plan (close_at_eof needs the rebuild to add the interval).
+    let mut defects = parse_json(&defects_raw);
+    if let Some(arr) = defects.as_array_mut() {
+        for d in arr.iter_mut() {
+            if d["code"].as_str() == Some(code.as_str()) {
+                d["blocking"] = json!(false);
+                d["waived"] = json!(true);
+            }
+        }
+    }
+    save_defect_chat(&state, &id, &dc, Some(&defects)).await?;
+    requeue_planning(&state, &id, "Re-planning with the approved defect resolution…").await?;
+    Ok(Json(json!({"ok": true, "code": code, "action": action, "mode": mode, "defect_chat": dc})))
 }
 
 /// One JPEG frame from the retained SOURCE video at fraction t through an

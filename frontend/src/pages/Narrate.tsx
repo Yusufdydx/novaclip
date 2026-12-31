@@ -263,6 +263,160 @@ function fmtMmSs(secs: number): string {
   return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
 }
 
+
+const DEFECT_ACTION_LABELS: Record<string, string> = {
+  waive_script_marker_mismatch: "Ignore the script marker mismatch — audio markers rule (script still cleans names/numbers)",
+  drop_unclosed_tail: "Cut off the unclosed tail — the last instruction and anything after it are dropped from the video",
+  close_at_eof: "Close the final instruction at end of audio — keep its moment; narration after it is dropped",
+};
+const WAIVABLE_ACTIONS: Record<string, string[]> = {
+  SCRIPT_AUDIO_MARKER_MISMATCH: ["waive_script_marker_mismatch"],
+  UNCLOSED_INTERVAL: ["drop_unclosed_tail", "close_at_eof"],
+};
+
+// Chat for a (non-moment) blocking defect or a provider error: the AI
+// explains the error in plain English and may propose a concrete,
+// server-validated resolution action; Apply executes exactly that action
+// (waive / drop tail / close at EOF) and re-plans. No action is invented
+// in the UI — the server decides what is waivable per defect code.
+function DefectChat({ jobId, code, initialChat, waivedMode, planning, onApplied, defaultOpen }: {
+  jobId: string | null;
+  code: string;
+  initialChat?: MomentChatMsg[];
+  waivedMode?: string;
+  planning?: boolean;
+  onApplied?: () => void;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  const [messages, setMessages] = useState<MomentChatMsg[]>(initialChat || []);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const chatLen = (initialChat || []).length;
+  useEffect(() => {
+    setMessages((prev) => ((initialChat || []).length >= prev.length ? (initialChat || []) : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatLen]);
+  useEffect(() => {
+    if (open && listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
+  }, [messages, open, busy]);
+
+  if (!jobId) return null;
+  const actions = WAIVABLE_ACTIONS[code] || [];
+  const lastProposalMsg = [...messages].reverse().find((m) => m.role === "assistant" && m.proposal && typeof m.proposal === "object");
+
+  const send = async () => {
+    const text = input.trim();
+    if (!text || busy || planning) return;
+    setInput("");
+    setBusy(true);
+    setMessages((prev) => [...prev, { role: "user", text }]);
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/defects/chat`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, message: text }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Chat failed (HTTP ${r.status})`);
+      if (Array.isArray(d.chat)) setMessages(d.chat);
+    } catch (e: any) {
+      toast.error(e.message || "Chat failed");
+      setMessages((prev) => prev.slice(0, -1));
+      setInput(text);
+    } finally { setBusy(false); }
+  };
+
+  const apply = async (action?: string) => {
+    setApplying(true);
+    try {
+      const r = await fetch(`${API_BASE}/narrate-direct/jobs/${jobId}/defects/apply-resolution`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, action }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `Apply failed (HTTP ${r.status})`);
+      toast.success("Resolution applied — re-planning with it kept");
+      onApplied?.();
+    } catch (e: any) {
+      toast.error(e.message || "Apply failed");
+    } finally { setApplying(false); }
+  };
+
+  const actionButton = (action: string) => (
+    <button key={action} type="button" className="btn btn-sm btn-primary" disabled={applying || !!planning} onClick={() => void apply(action)}
+      style={{ background: "#22d3ee", color: "#000", fontWeight: 800, marginTop: "0.45rem", display: "block", width: "fit-content" }}>
+      {applying ? "Applying…" : `Apply: ${DEFECT_ACTION_LABELS[action] || action}`}
+    </button>
+  );
+
+  if (!open) {
+    return (
+      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(true)} style={{ color: "#22d3ee", fontWeight: 700, marginTop: "0.4rem" }} data-testid={`defect-chat-open-${code}`}>
+        Ask AI about this error{messages.length ? ` (${messages.length})` : ""}
+      </button>
+    );
+  }
+
+  return (
+    <div style={{ marginTop: "0.5rem", background: "#0c0c0f", border: "1px solid rgba(34,211,238,0.35)", borderRadius: "10px", padding: "0.65rem 0.7rem" }} data-testid={`defect-chat-${code}`}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem" }}>
+        <span style={{ fontSize: "0.78rem", color: "#fff", fontWeight: 700 }}>Ask the AI about this error</span>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen(false)} style={{ color: "#888", fontSize: "0.72rem" }}>Hide</button>
+      </div>
+      {waivedMode && (
+        <div style={{ fontSize: "0.74rem", color: "#4ade80", marginTop: "0.3rem" }}>
+          Resolved ({waivedMode === "waive" ? "waived — audio markers rule" : waivedMode}) — re-planning keeps this.
+        </div>
+      )}
+      <div style={{ fontSize: "0.72rem", color: "#888", marginTop: "0.2rem" }}>
+        The AI explains the error and, when a safe fix exists, proposes it for you to apply. Nothing is changed until you click Apply.
+      </div>
+      <div ref={listRef} style={{ marginTop: "0.55rem", display: "flex", flexDirection: "column", gap: "0.45rem", maxHeight: "280px", overflowY: "auto", paddingRight: "0.2rem" }}>
+        {messages.length === 0 && <div style={{ fontSize: "0.76rem", color: "#777" }}>No messages yet — ask what this error means or how to fix it safely.</div>}
+        {messages.map((m, i) => (
+          <div key={i} style={{ alignSelf: m.role === "user" ? "flex-end" : "flex-start", maxWidth: "92%" }}>
+            <div style={{
+              background: m.role === "user" ? "rgba(34,211,238,0.18)" : "#16161c",
+              border: `1px solid ${m.role === "user" ? "rgba(34,211,238,0.45)" : "rgba(255,255,255,0.12)"}`,
+              borderRadius: "10px", padding: "0.5rem 0.65rem", fontSize: "0.78rem", color: "#e6e6e6", lineHeight: 1.45, whiteSpace: "pre-wrap",
+            }}>
+              <b style={{ color: m.role === "user" ? "#22d3ee" : "#fbbf24", fontSize: "0.68rem", display: "block", marginBottom: "0.15rem" }}>{m.role === "user" ? "You" : "AI"}</b>
+              {m.text}
+              {m.role === "assistant" && m.proposal?.action && actionButton(String(m.proposal.action))}
+            </div>
+          </div>
+        ))}
+        {busy && <div style={{ fontSize: "0.76rem", color: "#9db3c8" }}>AI is thinking…</div>}
+      </div>
+      {planning && <div style={{ fontSize: "0.74rem", color: "#fbbf24", marginTop: "0.45rem" }}>Planning is running — chat resumes when it finishes.</div>}
+      {!waivedMode && actions.length > 0 && !lastProposalMsg && !planning && (
+        <div style={{ marginTop: "0.45rem" }}>
+          <div style={{ fontSize: "0.72rem", color: "#888" }}>Or apply a safe resolution directly:</div>
+          {actions.map(actionButton)}
+        </div>
+      )}
+      {lastProposalMsg && !waivedMode && !planning && (
+        <div style={{ marginTop: "0.2rem" }}>{actionButton(String((lastProposalMsg.proposal as any).action))}</div>
+      )}
+      <div style={{ display: "flex", gap: "0.45rem", marginTop: "0.55rem", alignItems: "flex-end" }}>
+        <textarea
+          className="input" rows={2} value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
+          placeholder="Ask about this error — e.g. can I just drop the last instruction? What do I lose if I waive this?"
+          disabled={busy || !!planning}
+          style={{ flex: 1, fontSize: "0.8rem" }}
+          data-testid={`defect-chat-input-${code}`}
+        />
+        <button type="button" className="btn btn-sm btn-primary" disabled={busy || !!planning || !input.trim()} onClick={() => void send()} style={{ background: "#22d3ee", color: "#000", fontWeight: 800 }} data-testid={`defect-chat-send-${code}`}>
+          {busy ? "Sending…" : "Send"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function Narrate() {
   const navigate = useNavigate();
   const [clips, setClips] = useState<LibraryClip[]>([]);
@@ -1109,6 +1263,13 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => { navigator.clipboard?.writeText(String(dPlan.provider_error.error || "")); toast.success("Error copied"); }}>Copy error</button>
                 <button type="button" className="btn btn-secondary btn-sm" onClick={retryDirectPlan} disabled={!!dBusy}>Retry analysis</button>
               </div>
+              <DefectChat
+                jobId={dJobId}
+                code="PROVIDER_ERROR"
+                initialChat={(Array.isArray(dPlan.defect_chat?.chats?.["PROVIDER_ERROR"]) ? dPlan.defect_chat.chats["PROVIDER_ERROR"] : undefined) || []}
+                planning={!!dPlanning}
+                onApplied={handleMomentApplied}
+              />
             </div>
           )}
 
@@ -1121,6 +1282,16 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                 <div key={i} style={{ background: "#131318", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "8px", padding: "0.5rem 0.7rem", marginBottom: "0.4rem", fontSize: "0.8rem", color: "#ddd" }}>
                   <b style={{ color: "#ef4444" }}>{d.code}</b> — {d.message}
                   {d.say_exactly && <div style={{ marginTop: "0.25rem", color: "#fbbf24" }}>Say exactly: “{d.say_exactly}” at that point, then re-upload / retry.</div>}
+                  {d.code !== "MATCH_NOT_FOUND" && (
+                    <DefectChat
+                      jobId={dJobId}
+                      code={String(d.code || "PROVIDER_ERROR")}
+                      initialChat={(Array.isArray(dPlan.defect_chat?.chats?.[d.code]) ? dPlan.defect_chat.chats[d.code] : undefined) || []}
+                      waivedMode={dPlan.defect_chat?.waived?.[d.code]}
+                      planning={!!dPlanning}
+                      onApplied={handleMomentApplied}
+                    />
+                  )}
                   {(d.code === "MATCH_NOT_FOUND") && (() => {
                     const mIdx = typeof d.instruction_index === "number" ? d.instruction_index : Math.max(0, (parseInt(String(d.message || "").match(/instruction (\d+)/)?.[1] || "1", 10) - 1));
                     const chat = (Array.isArray(dPlan.matches) ? dPlan.matches.find((m: any) => m.instruction_index === mIdx)?.chat : undefined) || [];
@@ -1159,6 +1330,8 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
                       <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center", marginTop: "0.45rem", fontSize: "0.75rem", color: "#aaa" }}>
                         <span style={{ color: lowConf ? "#ef4444" : "#4ade80", fontWeight: 700 }}>Confidence {Math.round((s.confidence ?? 0) * 100)}%</span>
                         {Array.isArray(s.flags) && s.flags.map((f: string) => <span key={f} style={{ background: "rgba(251,191,36,0.15)", color: "#fbbf24", borderRadius: "6px", padding: "0.1rem 0.4rem", fontWeight: 700 }}>{f}</span>)}
+                        {Array.isArray(s.flags) && s.flags.includes("HARD_CUT_AT_20S") && <span style={{ color: "#fbbf24", fontWeight: 700 }}>Over 20s — open chat below to tighten it to the exact sentence</span>}
+                        {Array.isArray(s.flags) && s.flags.includes("OVERLAPPING_EVIDENCE") && <span style={{ color: "#fbbf24", fontWeight: 700 }}>Overlaps another moment — open chat below to move this one</span>}
                         <label>Sentences <input type="number" value={ed.ss} onChange={(e) => setEd({ ss: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /> → <input type="number" value={ed.es} onChange={(e) => setEd({ es: Number(e.target.value) || 0 })} style={{ width: "64px", background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }} /></label>
                         <label>Crop <select value={ed.crop} onChange={(e) => setEd({ crop: e.target.value, keyframes: undefined })} style={{ background: "#0c0c0f", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", padding: "0.2rem 0.35rem" }}><option value="auto">Auto (rotate)</option><option value="center">Center</option><option value="left">Left</option><option value="right">Right</option></select></label>
                         {s.crop_source === "ai" && <span style={{ background: "rgba(34,211,238,0.15)", color: "#22d3ee", fontSize: "0.68rem", fontWeight: 700 }}>AI placed ✓</span>}

@@ -442,6 +442,34 @@ pub fn timeline_events(narration_ranges: &[(f64, f64)], interval_open_starts: &[
     events
 }
 
+/// User-approved defect waivers from defect_chat_json: [(code, mode)].
+/// Modes: SCRIPT_AUDIO_MARKER_MISMATCH -> "waive"; UNCLOSED_INTERVAL ->
+/// "drop_unclosed_tail" | "close_at_eof". Stored by the defect-chat API.
+pub fn waived_modes(defect_chat_json: &Option<String>) -> Vec<(String, String)> {
+    let v: Value = defect_chat_json.as_deref()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null);
+    let mut out = Vec::new();
+    if let Some(obj) = v["waived"].as_object() {
+        for (k2, m) in obj {
+            if let Some(ms) = m.as_str() {
+                if !ms.is_empty() { out.push((k2.clone(), ms.to_string())); }
+            }
+        }
+    }
+    out
+}
+
+/// Demote waived defects to non-blocking (they stay listed for transparency).
+pub fn apply_waivers(defects: &mut Vec<Defect>, waived: &[(String, String)]) {
+    if waived.is_empty() { return; }
+    for d in defects.iter_mut() {
+        if waived.iter().any(|(c, _)| c == &d.code) {
+            d.blocking = false;
+        }
+    }
+}
+
 // ------------------------------------------------------------------ async stage flow
 
 async fn run_ffmpeg(args: &[String]) -> Result<()> {
@@ -834,6 +862,7 @@ struct PlanRow {
     matches_json: Option<String>,
     script_alignment_json: Option<String>,
     source_sentences_json: Option<String>,
+    defect_chat_json: Option<String>,
 }
 
 fn parse_stored<T: serde::de::DeserializeOwned>(s: &Option<String>) -> Option<T> {
@@ -841,16 +870,16 @@ fn parse_stored<T: serde::de::DeserializeOwned>(s: &Option<String>) -> Option<T>
 }
 
 async fn load_plan_row(db: &DbPool, task_id: &str) -> Result<PlanRow> {
-    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
         sqlx::query_as(
-            "SELECT vo_path, script_text, status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json FROM narrate_direct_plans WHERE task_id = ?",
+            "SELECT vo_path, script_text, status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json, defect_chat_json FROM narrate_direct_plans WHERE task_id = ?",
         )
         .bind(task_id)
         .fetch_optional(db)
         .await?;
-    let (vo_path, script_text, side_status, source_path, _vo_path2, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json) =
+    let (vo_path, script_text, side_status, source_path, _vo_path2, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json, defect_chat_json) =
         row.context("narrate_direct_plans row missing")?;
-    Ok(PlanRow { vo_ref: vo_path.clone(), script_text, side_status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json })
+    Ok(PlanRow { vo_ref: vo_path.clone(), script_text, side_status, source_path, vo_path, edl_json, defects_json, branding_json, source_words_json, vo_words_json, vo_sentences_json, aligned_texts_json, segment_plan_json, matches_json, script_alignment_json, source_sentences_json, defect_chat_json })
 }
 
 /// VO caption words for one kept narration range, shifted to the final
@@ -1116,9 +1145,26 @@ instruction_index: None,
         intervals.push(Interval { instr_text: text, instr_w_start: ws, instr_w_end: we, evidence: None });
         prev_end = close.end;
     }
+    // User-approved waiver: close the final unclosed interval at end-of-audio
+    // so its evidence moment is kept (narration after it ends up inside the
+    // interval and is dropped — the user chose this in defect chat).
+    let waived = waived_modes(&row.defect_chat_json);
+    let eof_close = waived.iter().any(|(c, m)| c == "UNCLOSED_INTERVAL" && m == "close_at_eof");
+    if eof_close && markers.len() % 2 == 1 && !markers.is_empty() {
+        let open = &markers[markers.len() - 1];
+        if open.start > prev_end + 0.05 {
+            narration_ranges.push((prev_end, open.start));
+        }
+        let ws = open.word_end_idx + 1;
+        let we = vo_words_vec.len();
+        let text = aligned_text_for_words(&vo_words_vec, &vo_sentences, &aligned_texts, ws, we);
+        intervals.push(Interval { instr_text: text, instr_w_start: ws, instr_w_end: we, evidence: None });
+        prev_end = vo_dur;
+    }
     if markers.len() % 2 == 0 && vo_dur > prev_end + 0.05 {
         narration_ranges.push((prev_end, vo_dur));
     }
+    apply_waivers(&mut defects, &waived);
     let has_blocking = defects.iter().any(|d| d.blocking);
 
     // --- Call A: completeness classification (only when structurally paired) ---
@@ -1234,6 +1280,7 @@ instruction_index: None,
             let tx = m["user_correction"].as_str()?.to_string();
             if tx.trim().is_empty() { None } else { Some((ii, tx)) }
         }).collect();
+    apply_waivers(&mut defects, &waived);
     let blocking_now = defects.iter().any(|d| d.blocking);
     let mut match_notes: Vec<Value> = Vec::new();
     let mut evidence_ranges: Vec<(f64, f64)> = Vec::new();
@@ -2211,6 +2258,26 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0].start - 100.0).abs() < 1e-9);
         assert!((out[1].end - 100.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn waivers_demote_only_listed_codes() {
+        let mut defects = vec![
+            Defect { code: "SCRIPT_AUDIO_MARKER_MISMATCH".into(), blocking: true, instruction_index: None, after_word_idx: None, message: "m".into(), say_exactly: None },
+            Defect { code: "UNCLOSED_INTERVAL".into(), blocking: true, instruction_index: None, after_word_idx: None, message: "m".into(), say_exactly: None },
+            Defect { code: "MATCH_NOT_FOUND".into(), blocking: true, instruction_index: Some(0), after_word_idx: None, message: "m".into(), say_exactly: None },
+        ];
+        apply_waivers(&mut defects, &[
+            ("SCRIPT_AUDIO_MARKER_MISMATCH".into(), "waive".into()),
+            ("UNCLOSED_INTERVAL".into(), "close_at_eof".into()),
+        ]);
+        assert!(!defects[0].blocking);
+        assert!(!defects[1].blocking);
+        assert!(defects[2].blocking, "unwaived defects stay blocking");
+        // waived_modes parses the stored JSON shape
+        let raw = Some(r#"{"waived":{"UNCLOSED_INTERVAL":"drop_unclosed_tail"}}"#.to_string());
+        assert_eq!(waived_modes(&raw), vec![("UNCLOSED_INTERVAL".to_string(), "drop_unclosed_tail".to_string())]);
+        assert!(waived_modes(&None).is_empty());
     }
 
     #[test]
