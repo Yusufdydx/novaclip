@@ -1,11 +1,11 @@
-error[E0277]: the trait bound `(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>): FromRow<'r, _>` is not satisfied
-   --> crates/worker/src/pipeline/narrate_direct.rs:878:10
+error[E0382]: borrow of moved value: `id`
+   --> crates/api/src/routes/narrate_direct.rs:252:13
     |
-878 |         .fetch_optional(db)
-    |          ^^^^^^^^^^^^^^ unsatisfied trait bound
-    |
-    = help: the trait `for<'r> FromRow<'r, SqliteRow>` is not implemented for `(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)`
-    = help: the following other types implement trait `FromRow<'r, R>`:
-              (T₁, T₂, …, Tₙ) up to tuples of arity 16
+236 |       Path(id): Path<String>,
+    |            -- move occurs because `id` has type `std::string::String`, which does not implement the `Copy` trait
+...
+251 |       ).bind(id).fetch_optional(&state.db).await.ok().flatten().flatten();
+    |              -- value moved here
+252 |       Ok(Json(json!({
 --
-error: could not compile `novaclip-worker` (lib) due to 1 previous error
+error: could not compile `novaclip-api` (bin "novaclip-api") due to 1 previous error; 6 warnings emitted
