@@ -1280,8 +1280,8 @@ instruction_index: None,
             }
             match_notes.retain(|m| !(m["instruction_index"].as_u64() == Some(ii as u64) && !m["source_start"].is_number()));
             let windows = source_windows(&source_sentences);
-            let mut best: Option<(usize, usize, f64, String)> = None; // start_sent, end_sent, conf, matched_text
-            let mut candidate: Option<(usize, usize, f64, String)> = None; // best AI suggestion when found=false
+            let mut best: Option<(usize, usize, f64, String, String)> = None; // start_sent, end_sent, conf, matched_text, reasoning
+            let mut candidate: Option<(usize, usize, f64, String, String)> = None; // best AI suggestion when found=false
             for (w_lo, w_hi) in &windows {
                 let listing: Vec<String> = source_sentences[*w_lo..=*w_hi].iter()
                     .map(|s| format!("[{}] {}…{}", s.index, fmt_mmss(s.start), s.text))
@@ -1295,13 +1295,14 @@ instruction_index: None,
                     let es = v["end_sentence"].as_u64().unwrap_or(0) as usize;
                     let conf = v["confidence"].as_f64().unwrap_or(0.0);
                     let matched = v["matched_text"].as_str().unwrap_or("").to_string();
+                    let reasoning = v["reasoning"].as_str().unwrap_or("").to_string();
                     if ss >= *w_lo && es <= *w_hi && ss <= es && valid_matched_text(&source_sentences, ss, es, &matched) {
                         if v["found"].as_bool() == Some(true) {
                             if best.as_ref().map(|b| conf > b.2).unwrap_or(true) {
-                                best = Some((ss, es, conf, matched.clone()));
+                                best = Some((ss, es, conf, matched.clone(), reasoning.clone()));
                             }
                         } else if candidate.as_ref().map(|b| conf > b.2).unwrap_or(true) {
-                            candidate = Some((ss, es, conf.min(0.5), matched.clone()));
+                            candidate = Some((ss, es, conf.min(0.5), matched.clone(), reasoning.clone()));
                         }
                     }
                 }
@@ -1309,7 +1310,7 @@ instruction_index: None,
             let mut best_was_suggested = false;
             let best = match best { Some(b) => Some(b), None => { best_was_suggested = candidate.is_some(); candidate } };
             match best {
-                Some((ss, es, conf, matched)) => {
+                Some((ss, es, conf, matched, reasoning)) => {
                     let matched = if matched_is_exact(&source_sentences, ss, es, &matched) { matched } else { source_sentences[ss..=es].iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ") };
                     let (st, en, hard) = resolve_boundaries(&source_words_vec, &source_sentences, ss, es);
                     let mut flags: Vec<String> = Vec::new();
@@ -1320,7 +1321,7 @@ instruction_index: None,
                     if en - st < 1.5 { flags.push("LOW_CONFIDENCE_MATCH".to_string()); }
                     evidence_ranges.push((st, en));
                     iv.evidence = Some((ss, es, st, en, hard, conf, matched.clone()));
-                    match_notes.push(json!({"instruction_index": ii, "start_sentence": ss, "end_sentence": es, "source_start": st, "source_end": en, "confidence": conf, "matched_text": matched, "reasoning": v["reasoning"].as_str().unwrap_or_default(), "instruction_text": iv.instr_text.clone(), "flags": flags, "suggested": best_was_suggested, "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
+                    match_notes.push(json!({"instruction_index": ii, "start_sentence": ss, "end_sentence": es, "source_start": st, "source_end": en, "confidence": conf, "matched_text": matched, "reasoning": reasoning, "instruction_text": iv.instr_text.clone(), "flags": flags, "suggested": best_was_suggested, "user_correction": corrections_map.get(&ii).cloned().unwrap_or_default()}));
                 }
                 None => {
                     defects.push(Defect {
