@@ -1413,6 +1413,16 @@ async fn import_drive_tracking(
 
 // ---------- Kaggle face tracking (signed bundle links, kernel dispatch) ----------
 
+/// New Kaggle API tokens (KGAT_…) authenticate as Bearer; classic
+/// kaggle.json username+key pairs use HTTP Basic. Both hit www.kaggle.com/api/v1.
+fn kaggle_auth(rb: reqwest::RequestBuilder, creds: &crate::routes::kaggle_settings::KaggleCreds) -> reqwest::RequestBuilder {
+    if creds.key.starts_with("KGAT_") {
+        rb.bearer_auth(&creds.key)
+    } else {
+        rb.basic_auth(&creds.username, Some(&creds.key))
+    }
+}
+
 fn kaggle_plain_error(raw: &str) -> String {
     let low = raw.to_lowercase();
     if low.contains("quota") || low.contains("limit") || low.contains("429") {
@@ -1466,29 +1476,26 @@ async fn kaggle_track_start(
     let script_src = include_str!("../../../../novaclip_reframe/kaggle_kernel.py")
         .replace("__BUNDLE_URL__", &bundle_url);
     let layout = req.layout.clone().filter(|l| !l.trim().is_empty());
-    let metadata = json!({
-        "id": format!("{}/{}", creds.username, slug),
-        "title": format!("NovaClip tracking {}", short),
-        "code_file": "script.py",
-        "language": "python",
-        "kernel_type": "script",
-        "is_private": true,
-        "enable_gpu": true,
-        "enable_internet": true,
-        "machine_shape": "NvidiaTeslaT4",
-        "dataset_sources": [],
-        "kernel_sources": []
-    }).to_string();
     let _ = layout; // layout lives in the bundle manifest (tasks.reframe_layout)
-    let form = reqwest::multipart::Form::new()
-        .part("metadata", reqwest::multipart::Part::text(metadata))
-        .part("script", reqwest::multipart::Part::bytes(script_src.into_bytes())
-            .file_name("script.py").mime_str("text/x-python")
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?);
+    // Kaggle kernels/push is a JSON API: {slug, newTitle, text, language,
+    // kernelType, ...}. Verified live 2027-01-02 with a KGAT_ Bearer token.
+    let payload = json!({
+        "slug": format!("{}/{}", creds.username, slug),
+        "newTitle": format!("NovaClip tracking {}", short),
+        "text": script_src,
+        "language": "python",
+        "kernelType": "script",
+        "isPrivate": true,
+        "enableGpu": true,
+        "enableInternet": true,
+        "datasetDataSources": [],
+        "competitionDataSources": [],
+        "kernelDataSources": [],
+        "dockerImagePinningType": "latest"
+    });
     let client = reqwest::Client::new();
-    let resp = client.post("https://www.kaggle.com/api/v1/kernels/push")
-        .basic_auth(&creds.username, Some(&creds.key))
-        .multipart(form)
+    let resp = kaggle_auth(client.post("https://www.kaggle.com/api/v1/kernels/push"), &creds)
+        .json(&payload)
         .timeout(std::time::Duration::from_secs(120))
         .send().await;
     let (ok, body) = match resp {
@@ -1556,8 +1563,8 @@ async fn kaggle_track_status(
     };
     let slug = slug.unwrap_or_default();
     let client = reqwest::Client::new();
-    let url = format!("https://www.kaggle.com/api/v1/kernels/status/{}/{}", creds.username, slug);
-    let resp = client.get(&url).basic_auth(&creds.username, Some(&creds.key))
+    let url = format!("https://www.kaggle.com/api/v1/kernels/status?userName={}&kernelSlug={}", creds.username, slug);
+    let resp = kaggle_auth(client.get(&url), &creds)
         .timeout(std::time::Duration::from_secs(60)).send().await;
     let body_text = match resp {
         Ok(r) => r.text().await.unwrap_or_default(),
@@ -1569,8 +1576,8 @@ async fn kaggle_track_status(
     match kstatus.as_str() {
         "COMPLETE" => {
             // Download kernel output zip and pull tracking_multi.json out of it.
-            let out_url = format!("https://www.kaggle.com/api/v1/kernels/output/{}/{}", creds.username, slug);
-            let bytes = client.get(&out_url).basic_auth(&creds.username, Some(&creds.key))
+            let out_url = format!("https://www.kaggle.com/api/v1/kernels/output?userName={}&kernelSlug={}", creds.username, slug);
+            let bytes = kaggle_auth(client.get(&out_url), &creds)
                 .timeout(std::time::Duration::from_secs(180)).send().await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Kaggle output download failed: {}", e)}))))?
                 .bytes().await

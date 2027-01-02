@@ -374,7 +374,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
             <input
               type="password"
               className="input"
-              placeholder="Kaggle API key (from kaggle.json — blank keeps the saved key)"
+              placeholder="Kaggle API token (KGAT_…) or kaggle.json key"
               value={kaggleKey}
               onChange={(e) => setKaggleKey(e.target.value)}
               style={{ width: "100%", fontFamily: "monospace", fontSize: "0.82rem" }}
