@@ -1,6 +1,7 @@
 target/
 models/
-novaclip_reframe/
+novaclip_reframe/*
+!novaclip_reframe/kaggle_kernel.py
 yolo11n-seg.pt
 yt-dlp.exe
 *.pt
