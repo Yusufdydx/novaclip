@@ -1466,7 +1466,9 @@ async fn kaggle_track_start(
     build_job_bundle_zip(&state, &id).await?;
     let token = Uuid::new_v4().simple().to_string();
     let short: String = id.chars().take(8).collect();
-    let slug = format!("novaclip-{}-{}", short, &token[..8]);
+    // Kaggle derives the kernel slug from the TITLE (lowercased, spaces→-),
+    // ignoring a mismatched slug — the title below must slugify to this.
+    let slug = format!("novaclip-tracking-{}-{}", short, &token[..8]);
     sqlx::query("INSERT INTO kaggle_runs (token, task_id, kernel_slug, status, layout) VALUES (?, ?, ?, 'created', ?)")
         .bind(&token).bind(&id).bind(&slug).bind(req.layout.as_deref())
         .execute(&state.db).await
@@ -1481,7 +1483,7 @@ async fn kaggle_track_start(
     // kernelType, ...}. Verified live 2027-01-02 with a KGAT_ Bearer token.
     let payload = json!({
         "slug": format!("{}/{}", creds.username, slug),
-        "newTitle": format!("NovaClip tracking {}", short),
+        "newTitle": format!("NovaClip tracking {} {}", short, &token[..8]),
         "text": script_src,
         "language": "python",
         "kernelType": "script",
