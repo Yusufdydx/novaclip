@@ -84,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(routes::narrate_router())
     .merge(routes::narrate_direct_router())
         .merge(routes::source_check_router())
+        .merge(routes::kaggle_settings_router())
         .merge(routes::design_router())
         // Thumbnail tools take base64 images, which exceed the 2 MB default.
         .merge(routes::mcp_router().layer(DefaultBodyLimit::max(30 * 1024 * 1024)))

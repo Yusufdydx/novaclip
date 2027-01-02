@@ -28,6 +28,10 @@ pub fn narrate_direct_router() -> Router<AppState> {
         .route("/narrate-direct/jobs/{id}/export-drive/{export_id}/status", get(export_drive_status))
         .route("/narrate-direct/jobs/{id}/export-drive/{export_id}/cancel", post(export_drive_cancel))
         .route("/narrate-direct/jobs/{id}/import-drive-tracking", post(import_drive_tracking))
+        .route("/narrate-direct/kaggle-bundle/{token}", get(kaggle_bundle_download))
+        .route("/narrate-direct/jobs/{id}/kaggle-track", post(kaggle_track_start))
+        .route("/narrate-direct/jobs/{id}/kaggle-track/status", get(kaggle_track_status))
+        .route("/narrate-direct/jobs/{id}/agent/explain", post(agent_explain))
 }
 
 /// Rough download-size estimate per quality cap (disk-gate sizing).
@@ -249,6 +253,12 @@ async fn get_plan(
     let defect_chat_raw: Option<String> = sqlx::query_scalar(
         "SELECT defect_chat_json FROM narrate_direct_plans WHERE task_id = ?",
     ).bind(&id).fetch_optional(&state.db).await.ok().flatten().flatten();
+    let vo_sentences_raw: Option<String> = sqlx::query_scalar(
+        "SELECT vo_sentences_json FROM narrate_direct_plans WHERE task_id = ?",
+    ).bind(&id).fetch_optional(&state.db).await.ok().flatten().flatten();
+    let aligned_raw: Option<String> = sqlx::query_scalar(
+        "SELECT aligned_texts_json FROM narrate_direct_plans WHERE task_id = ?",
+    ).bind(&id).fetch_optional(&state.db).await.ok().flatten().flatten();
     Ok(Json(json!({
         "task_id": id,
         "status": status,
@@ -264,6 +274,8 @@ async fn get_plan(
         "edl": parse_json(&edl),
         "provider_error": parse_json(&provider_error),
         "defect_chat": parse_json(&defect_chat_raw),
+        "vo_sentences": parse_json(&vo_sentences_raw),
+        "aligned_texts": parse_json(&aligned_raw),
     })))
 }
 
@@ -1397,4 +1409,266 @@ async fn import_drive_tracking(
         return Err((StatusCode::BAD_GATEWAY, Json(json!({"error": "Drive tracking file has no segments/frames"}))));
     }
     Ok(Json(json!({"tracking": parsed, "file_name": fname})))
+}
+
+// ---------- Kaggle face tracking (signed bundle links, kernel dispatch) ----------
+
+fn kaggle_plain_error(raw: &str) -> String {
+    let low = raw.to_lowercase();
+    if low.contains("quota") || low.contains("limit") || low.contains("429") {
+        format!("Kaggle says this key has hit its usage limit for now ({}). Swap in another key under Settings → Kaggle, then tap Run again.", raw)
+    } else if low.contains("401") || low.contains("unauthorized") || low.contains("invalid") && low.contains("key") {
+        format!("Kaggle rejected the saved key ({}). Re-paste the kaggle.json key in Settings → Kaggle and save, then run again.", raw)
+    } else if low.contains("403") || low.contains("permission") {
+        format!("Kaggle refused this key for kernel work ({}). Make sure the account is phone-verified, then try again.", raw)
+    } else {
+        format!("Kaggle tracking hit a problem: {}. Nothing was changed on this job — you can run it again, or use the Colab bundle instead.", raw)
+    }
+}
+
+fn kaggle_base_url(headers: &axum::http::HeaderMap) -> String {
+    if let Ok(u) = std::env::var("PUBLIC_BASE_URL") {
+        let u = u.trim().trim_end_matches('/');
+        if !u.is_empty() { return u.to_string(); }
+    }
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("456.licofy.com");
+    let proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("https");
+    format!("{}://{}", proto, host)
+}
+
+#[derive(Deserialize)]
+struct KaggleTrackRequest {
+    layout: Option<String>,
+}
+
+async fn kaggle_track_start(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<KaggleTrackRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    load_side(&state, &id).await?;
+    let creds = crate::routes::kaggle_settings::load_kaggle_creds(&state).await
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({
+            "error": "No Kaggle key saved yet — add one in Settings → Kaggle (username + key from kaggle.json), then run again."
+        }))))?;
+    // Ensure the bundle can be built before spending a kernel run.
+    build_job_bundle_zip(&state, &id).await?;
+    let token = Uuid::new_v4().simple().to_string();
+    let short: String = id.chars().take(8).collect();
+    let slug = format!("novaclip-{}-{}", short, &token[..8]);
+    sqlx::query("INSERT INTO kaggle_runs (token, task_id, kernel_slug, status, layout) VALUES (?, ?, ?, 'created', ?)")
+        .bind(&token).bind(&id).bind(&slug).bind(req.layout.as_deref())
+        .execute(&state.db).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    let base = kaggle_base_url(&headers);
+    let bundle_url = format!("{}/api/narrate-direct/kaggle-bundle/{}", base, token);
+    let script_src = include_str!("../../../../novaclip_reframe/kaggle_kernel.py")
+        .replace("__BUNDLE_URL__", &bundle_url);
+    let layout = req.layout.clone().filter(|l| !l.trim().is_empty());
+    let metadata = json!({
+        "id": format!("{}/{}", creds.username, slug),
+        "title": format!("NovaClip tracking {}", short),
+        "code_file": "script.py",
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": true,
+        "enable_gpu": true,
+        "enable_internet": true,
+        "machine_shape": "NvidiaTeslaT4",
+        "dataset_sources": [],
+        "kernel_sources": []
+    }).to_string();
+    let _ = layout; // layout lives in the bundle manifest (tasks.reframe_layout)
+    let form = reqwest::multipart::Form::new()
+        .part("metadata", reqwest::multipart::Part::text(metadata))
+        .part("script", reqwest::multipart::Part::bytes(script_src.into_bytes())
+            .file_name("script.py").mime_str("text/x-python")
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?);
+    let client = reqwest::Client::new();
+    let resp = client.post("https://www.kaggle.com/api/v1/kernels/push")
+        .basic_auth(&creds.username, Some(&creds.key))
+        .multipart(form)
+        .timeout(std::time::Duration::from_secs(120))
+        .send().await;
+    let (ok, body) = match resp {
+        Ok(r) => {
+            let ok = r.status().is_success();
+            (ok, r.text().await.unwrap_or_default())
+        }
+        Err(e) => (false, e.to_string()),
+    };
+    if !ok {
+        let plain = kaggle_plain_error(&body);
+        sqlx::query("UPDATE kaggle_runs SET status='error', error=?, updated_at=datetime('now') WHERE token=?")
+            .bind(&plain).bind(&token).execute(&state.db).await.ok();
+        return Err((StatusCode::BAD_GATEWAY, Json(json!({"error": plain}))));
+    }
+    sqlx::query("UPDATE kaggle_runs SET status='queued', updated_at=datetime('now') WHERE token=?")
+        .bind(&token).execute(&state.db).await.ok();
+    Ok(Json(json!({
+        "slug": slug,
+        "token": token,
+        "message": "Kaggle kernel started — face tracking is running on Kaggle's GPU. I'll tell you plainly when it's done or if anything goes wrong."
+    })))
+}
+
+async fn kaggle_bundle_download(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT task_id, created_at FROM kaggle_runs WHERE token = ?",
+    ).bind(&token).fetch_optional(&state.db).await.ok().flatten();
+    let (task_id, created_at) = row
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "Unknown or expired Kaggle bundle link"}))))?;
+    // 24h validity window (created_at is UTC 'YYYY-MM-DD HH:MM:SS').
+    let created_unix: i64 = sqlx::query_scalar(
+        "SELECT CAST(strftime('%s', ?) AS INTEGER)",
+    ).bind(&created_at).fetch_optional(&state.db).await.ok().flatten().unwrap_or(0);
+    let now_unix: i64 = sqlx::query_scalar("SELECT CAST(strftime('%s','now') AS INTEGER)")
+        .fetch_optional(&state.db).await.ok().flatten().unwrap_or(0);
+    if created_unix > 0 && now_unix - created_unix > 24 * 3600 {
+        return Err((StatusCode::GONE, Json(json!({"error": "This Kaggle bundle link has expired (24h) — start a new Kaggle run from NovaClip"}))));
+    }
+    let bytes = build_job_bundle_zip(&state, &task_id).await?;
+    Ok(([(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/zip"))], axum::body::Body::from(bytes)))
+}
+
+async fn kaggle_track_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    load_side(&state, &id).await?;
+    let row: Option<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT token, kernel_slug, status, error FROM kaggle_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+    ).bind(&id).fetch_optional(&state.db).await.ok().flatten();
+    let (token, slug, status, error) = match row {
+        Some(r) => r,
+        None => return Ok(Json(json!({"state": "none", "message": "No Kaggle run yet for this job — tap “Run face tracking on Kaggle” to start one."}))),
+    };
+    if status == "complete" || status == "error" {
+        return Ok(Json(json!({"state": status, "message": error.unwrap_or_default()})));
+    }
+    let creds = match crate::routes::kaggle_settings::load_kaggle_creds(&state).await {
+        Some(c) => c,
+        None => return Ok(Json(json!({"state": "error", "message": "The Kaggle key was removed from Settings, so I can't check on the run. Add the key again to continue."}))),
+    };
+    let slug = slug.unwrap_or_default();
+    let client = reqwest::Client::new();
+    let url = format!("https://www.kaggle.com/api/v1/kernels/status/{}/{}", creds.username, slug);
+    let resp = client.get(&url).basic_auth(&creds.username, Some(&creds.key))
+        .timeout(std::time::Duration::from_secs(60)).send().await;
+    let body_text = match resp {
+        Ok(r) => r.text().await.unwrap_or_default(),
+        Err(e) => return Ok(Json(json!({"state": "queued", "message": format!("Waiting on Kaggle… (couldn't reach Kaggle just now: {})", e)}))),
+    };
+    let v: Value = serde_json::from_str(&body_text).unwrap_or(json!({}));
+    let kstatus = v["status"].as_str().unwrap_or("").to_uppercase();
+    let fail_msg = v["failureMessage"].as_str().unwrap_or("").to_string();
+    match kstatus.as_str() {
+        "COMPLETE" => {
+            // Download kernel output zip and pull tracking_multi.json out of it.
+            let out_url = format!("https://www.kaggle.com/api/v1/kernels/output/{}/{}", creds.username, slug);
+            let bytes = client.get(&out_url).basic_auth(&creds.username, Some(&creds.key))
+                .timeout(std::time::Duration::from_secs(180)).send().await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Kaggle output download failed: {}", e)}))))?
+                .bytes().await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("Kaggle output read failed: {}", e)}))))?;
+            let tracking = extract_tracking_from_zip(&bytes)
+                .ok_or_else(|| (StatusCode::BAD_GATEWAY, Json(json!({"error": "Kaggle finished but its output had no tracking_multi.json — run again, or use the Colab bundle."}))))?;
+            sqlx::query("UPDATE kaggle_runs SET status='complete', updated_at=datetime('now') WHERE token=?")
+                .bind(&token).execute(&state.db).await.ok();
+            Ok(Json(json!({
+                "state": "complete",
+                "message": "Kaggle finished the face tracking. Tap “Apply tracking & save” and I'll attach it to this job's moments.",
+                "tracking": tracking,
+            })))
+        }
+        "ERROR" | "CANCELLED" | "FAILED" => {
+            let plain = kaggle_plain_error(if fail_msg.is_empty() { &body_text } else { &fail_msg });
+            sqlx::query("UPDATE kaggle_runs SET status='error', error=?, updated_at=datetime('now') WHERE token=?")
+                .bind(&plain).bind(&token).execute(&state.db).await.ok();
+            Ok(Json(json!({"state": "error", "message": plain})))
+        }
+        _ => Ok(Json(json!({"state": "running", "message": "Face tracking is running on Kaggle's GPU — this usually takes a few minutes. I'll keep checking."}))),
+    }
+}
+
+fn extract_tracking_from_zip(bytes: &[u8]) -> Option<Value> {
+    use std::io::Read as _;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    for name in ["tracking_multi.json", "tracking_result.json", "tracking.json"] {
+        if let Ok(mut f) = archive.by_name(name) {
+            let mut text = String::new();
+            if f.read_to_string(&mut text).is_ok() {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if v.get("segments").is_some() || v.get("frames").is_some() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------- Agent: plain-language explanation of EVERY error on a job ----------
+
+#[derive(Deserialize)]
+struct AgentExplainRequest {
+    question: Option<String>,
+}
+
+async fn agent_explain(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AgentExplainRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let side = load_side(&state, &id).await?;
+    let task: Option<(String, i32, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT status, progress, progress_message, error_message FROM tasks WHERE id = ?",
+    ).bind(&id).fetch_optional(&state.db).await.ok().flatten();
+    let kaggle_last: Option<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT kernel_slug, status, error FROM kaggle_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+    ).bind(&id).fetch_optional(&state.db).await.ok().flatten();
+    let mut low_conf: Vec<Value> = Vec::new();
+    if let Some(m) = parse_json(&side.7).as_array() {
+        for (i, x) in m.iter().enumerate() {
+            let conf = x["confidence"].as_f64().unwrap_or(1.0);
+            let flags = x["flags"].as_array().cloned().unwrap_or_default();
+            if conf < 0.65 || !flags.is_empty() || x["found"].as_bool() == Some(false) {
+                low_conf.push(json!({
+                    "moment": i + 1, "confidence": conf, "flags": flags,
+                    "instruction": x["instruction_text"].as_str().unwrap_or("").chars().take(160).collect::<String>(),
+                    "matched": x["matched_text"].as_str().unwrap_or("").chars().take(200).collect::<String>(),
+                }));
+            }
+        }
+    }
+    let context = json!({
+        "job_id": id,
+        "plan_status": side.0,
+        "task": task,
+        "defects": parse_json(&side.6),
+        "provider_error": parse_json(&side.9),
+        "flagged_moments": low_conf,
+        "kaggle_last_run": kaggle_last,
+        "question": req.question,
+    });
+    let system = "You are the NovaClip Narrate AI assistant. The user is \
+non-technical. Explain EVERYTHING wrong with this video narration job in plain, everyday language: \
+what happened, why, and what the user can do next. Use the smallest words that stay accurate. \
+Never invent causes not in the data; if something is a guess, say so. \
+Reply ONLY with JSON: {\"explanation\": string, \"fixes\": [{\"title\": short button label, \"detail\": one plain sentence, \"kind\": one of retry_plan|kaggle_track|render|manual, \"instruction_index\": number or null}]}. \
+Fix kinds: retry_plan = re-run the AI analysis; kaggle_track = run Kaggle face tracking; render = render the video; manual = user action described in detail (re-record, tick reviewed, fix sentence numbers). \
+Order fixes by how much they unblock the user.";
+    let user = format!("Here is the full error/state context for this job (JSON):\n{}", context.to_string());
+    let v = gemini_json_chat(&state, system, user).await?;
+    let mut fixes = v["fixes"].as_array().cloned().unwrap_or_default();
+    fixes.retain(|f| matches!(f["kind"].as_str().unwrap_or(""), "retry_plan" | "kaggle_track" | "render" | "manual"));
+    Ok(Json(json!({
+        "explanation": v["explanation"].as_str().unwrap_or("I couldn't explain this one — try the Retry analysis button."),
+        "fixes": fixes,
+    })))
 }

@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { api, API_BASE } from "../lib/api";
 import LibraryPicker, { type LibraryClip } from "../components/LibraryPicker";
 import CropDragModal from "../components/CropDragModal";
+import NarrateAiChat from "../components/NarrateAiChat";
 import ElapsedTimer from "../components/ElapsedTimer";
 
 const VOICES = [
@@ -446,7 +447,7 @@ export default function Narrate() {
   const [watermarkPos, setWatermarkPos] = useState("top_right");
 
   // --- Direct mode ("clip clip clip") state ---
-  const [mode, setMode] = useState<"existing" | "direct">("existing");
+  const [mode, setMode] = useState<"existing" | "direct" | "direct-ai">("existing");
   const [dUrl, setDUrl] = useState("");
   const [dQuality, setDQuality] = useState("1080");
   const [dAspect, setDAspect] = useState("9:16");
@@ -1025,7 +1026,15 @@ print("Bundle:", zips[-1], "| segments:", len(mp4s))
       <div style={{ display: "flex", gap: "0.5rem", justifyContent: "center", marginBottom: "1.5rem", flexWrap: "wrap" }}>
         <button type="button" onClick={() => setMode("existing")} className="btn btn-sm" style={{ background: mode === "existing" ? "#22d3ee" : "#131318", color: mode === "existing" ? "#000" : "#ccc", border: "1px solid rgba(255,255,255,0.15)", fontWeight: 700 }}>From existing clips</button>
         <button type="button" onClick={() => setMode("direct")} className="btn btn-sm" style={{ background: mode === "direct" ? "#22d3ee" : "#131318", color: mode === "direct" ? "#000" : "#ccc", border: "1px solid rgba(255,255,255,0.15)", fontWeight: 700 }}>Direct — paste link + your voice</button>
+        <button type="button" onClick={() => setMode("direct-ai")} className="btn btn-sm" style={{ background: mode === "direct-ai" ? "#22d3ee" : "#131318", color: mode === "direct-ai" ? "#000" : "#ccc", border: "1px solid rgba(255,255,255,0.15)", fontWeight: 700 }}>✨ Narrate AI — chat guided</button>
       </div>
+
+      {mode === "direct-ai" && (
+        <NarrateAiChat
+          jobId={dJobId || null}
+          onJobCreated={(id) => { persistDirectJob(id); setDJobId(id); setDLoadError(""); setDPlan(null); setDPlanning(true); setDRunSeq((s) => s + 1); refreshRecent(); }}
+        />
+      )}
 
       {mode === "existing" && (<>
       <div style={card}>

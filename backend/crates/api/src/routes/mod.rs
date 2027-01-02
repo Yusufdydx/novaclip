@@ -11,6 +11,7 @@ pub mod narrate_direct;
 pub mod mcp;
 pub mod source_check;
 pub mod design;
+pub mod kaggle_settings;
 
 pub use health::health_router;
 pub use tasks::tasks_router;
@@ -25,3 +26,4 @@ pub use narrate_direct::narrate_direct_router;
 pub use mcp::mcp_router;
 pub use source_check::source_check_router;
 pub use design::design_router;
+pub use kaggle_settings::kaggle_settings_router;

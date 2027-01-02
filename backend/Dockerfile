@@ -19,6 +19,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
 COPY migrations ./migrations
+COPY novaclip_reframe ./novaclip_reframe
 
 # Deepgram-only: do NOT add --features vosk/whisper/diarize/full
 RUN cargo build --release -p novaclip-api

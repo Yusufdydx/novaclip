@@ -20,6 +20,10 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const [ytCookies, setYtCookies] = useState("");
   const [ytCookieMsg, setYtCookieMsg] = useState("");
   const [ytTesting, setYtTesting] = useState(false);
+  const [kaggleUser, setKaggleUser] = useState("");
+  const [kaggleKey, setKaggleKey] = useState("");
+  const [kaggleStatus, setKaggleStatus] = useState("");
+  const [kaggleMsg, setKaggleMsg] = useState("");
 
   useEffect(() => {
     if (isOpen) {
@@ -33,8 +37,45 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
       setWavespeedKey(localStorage.getItem("novaclip_wavespeed_key") || "");
       setUploadpostKey(localStorage.getItem("novaclip_uploadpost_key") || "");
       setSaved(false);
+      setKaggleMsg("");
+      fetch("/kaggle/credentials").then(r => r.json()).then(d => {
+        setKaggleUser(d.username || "");
+        setKaggleStatus(d.exists ? `Saved for ${d.username} (${d.key_masked})` : "No Kaggle key saved yet");
+      }).catch(() => setKaggleStatus("Couldn't check saved Kaggle key"));
     }
   }, [isOpen]);
+
+  const handleSaveKaggle = async () => {
+    setKaggleMsg("Saving…");
+    try {
+      const r = await fetch("/kaggle/credentials", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: kaggleUser.trim(), key: kaggleKey.trim() }),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      setKaggleKey("");
+      setKaggleMsg(`Saved — Kaggle face tracking will use account “${d.username}”.`);
+      setKaggleStatus(`Saved for ${d.username}`);
+    } catch (e: any) {
+      setKaggleMsg(`Error: ${e.message || e}`);
+    }
+  };
+
+  const handleRemoveKaggle = async () => {
+    setKaggleMsg("Removing…");
+    try {
+      const r = await fetch("/kaggle/credentials", { method: "DELETE" });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok && !d.removed) throw new Error(d.error || `HTTP ${r.status}`);
+      setKaggleUser(""); setKaggleKey("");
+      setKaggleMsg("Removed. Paste a new key any time to rotate.");
+      setKaggleStatus("No Kaggle key saved yet");
+    } catch (e: any) {
+      setKaggleMsg(`Error: ${e.message || e}`);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -313,6 +354,41 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
               <span style={{ fontSize: "0.72rem", color: "#aaa", marginTop: "0.3rem", display: "block", wordBreak: "break-word" }}>{ytCookieMsg}</span>
             )}
             <span style={{ fontSize: "0.7rem", color: "#888", marginTop: "0.2rem", display: "block" }}>Stored only on this server and used for YouTube downloads (fixes bot-check on datacenter IPs). Test checks metadata only — no download.</span>
+          </div>
+
+          {/* Kaggle (face tracking) — single active key, manual rotation */}
+          <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.3rem" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.85rem", fontWeight: 600 }}>
+                <Key size={14} color="var(--accent, #FFE000)" /> Kaggle API (face tracking)
+              </label>
+              <span style={{ fontSize: "0.72rem", color: "#aaa" }}>{kaggleStatus}</span>
+            </div>
+            <input
+              className="input"
+              placeholder="Kaggle username"
+              value={kaggleUser}
+              onChange={(e) => setKaggleUser(e.target.value)}
+              style={{ width: "100%", fontFamily: "monospace", fontSize: "0.82rem", marginBottom: "0.4rem" }}
+            />
+            <input
+              type="password"
+              className="input"
+              placeholder="Kaggle API key (from kaggle.json — blank keeps the saved key)"
+              value={kaggleKey}
+              onChange={(e) => setKaggleKey(e.target.value)}
+              style={{ width: "100%", fontFamily: "monospace", fontSize: "0.82rem" }}
+            />
+            <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.4rem" }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleSaveKaggle}>Save Kaggle Key</button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleRemoveKaggle}>Remove Key</button>
+            </div>
+            {kaggleMsg && (
+              <span style={{ fontSize: "0.72rem", color: "#aaa", marginTop: "0.3rem", display: "block", wordBreak: "break-word" }}>{kaggleMsg}</span>
+            )}
+            <span style={{ fontSize: "0.7rem", color: "#888", marginTop: "0.2rem", display: "block" }}>
+              One active key at a time. If Kaggle tracking fails with a limit/key error, paste a new key here to rotate — the Narrate AI tab will tell you in plain language when this happens. Get the key at kaggle.com → Settings → API → Create New Token (downloads kaggle.json with username + key). Stored only on this server (saved key is never shown back, only its last 4 characters).
+            </span>
           </div>
         </div>
 
